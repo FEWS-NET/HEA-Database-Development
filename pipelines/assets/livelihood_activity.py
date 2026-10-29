@@ -110,6 +110,11 @@ WORKSHEET_MAP = {
 
 SUBTOTAL_PREFIXES = ("total", "sub-total", "subtotal", "sous-total", "revenu total", "kcal total")
 
+# Key that marks a Baseline Livelihood Activity saved for a Wealth Group that is empty or 0 in the BSS, while
+# another Baseline Wealth Group has reconciled data for the same Livelihood Strategy. Not a model field, so it is
+# not included in the fixture.
+EMPTY_BASELINE_ACTIVITY = "empty_baseline_activity"
+
 # Labels in the 'Data' worksheet that mark the start of a Livelihood Strategy whose detail is actually
 # captured on the 'Data2' or 'Data3' worksheet, e.g. 'WILD FOODS -- see worksheet Data 3'.
 # A placeholder strategy is started for the heading, but its
@@ -293,7 +298,7 @@ def _get_completeness_dataframe(summary_df: pd.DataFrame, column: str) -> pd.Dat
     # Ignore irrelevant strategy types
     completeness_df = completeness_df[
         completeness_df["strategy_type"].isin(
-            completeness_df.groupby("strategy_type")[["recognized", "summary"]]
+            completeness_df.groupby("strategy_type", observed=False)[["recognized", "summary"]]
             .sum()
             .sum(axis=1)
             .loc[lambda x: x > 0]
@@ -312,7 +317,8 @@ def _get_completeness_dataframe(summary_df: pd.DataFrame, column: str) -> pd.Dat
     completeness_df = completeness_df.set_index(["strategy_type", "wealth_group_category"])
     completeness_df = completeness_df.unstack()
     completeness_df.loc["Total"] = completeness_df.sum()
-    completeness_df = completeness_df.stack()
+    # Drop the rows where every value is NaN
+    completeness_df = completeness_df.stack(future_stack=True).dropna(how="all")
     # Add the difference
     completeness_df["unrecognized"] = completeness_df["summary"] - completeness_df["recognized"]
     # Add the completeness percentage
@@ -1219,6 +1225,26 @@ def get_instances_from_dataframe(
                     ]
                 )
             ]
+
+            # If any Baseline Wealth Group has reconciled data for this Livelihood Strategy, then also save a Livelihood
+            # Activity for the other Baseline Wealth Groups, even though they are empty or 0 in the BSS.
+            baseline_wealth_groups = {
+                tuple(livelihood_activity["wealth_group"])
+                for livelihood_activity in non_empty_livelihood_activities
+                if livelihood_activity["wealth_group"][3] == ""
+            }
+            if baseline_wealth_groups and activity_type != ActivityLabel.LivelihoodActivityType.LIVELIHOOD_SUMMARY:
+                for livelihood_activity in livelihood_activities_for_strategy:
+                    wealth_group = tuple(livelihood_activity["wealth_group"])
+                    if (
+                        wealth_group[2]  # Make sure there is a Wealth Category
+                        and wealth_group[3] == ""  # Baseline Wealth Groups only
+                        # Only one Livelihood Activity per Wealth Group, even if the BSS has duplicate columns
+                        and wealth_group not in baseline_wealth_groups
+                    ):
+                        livelihood_activity[EMPTY_BASELINE_ACTIVITY] = True
+                        non_empty_livelihood_activities.append(livelihood_activity)
+                        baseline_wealth_groups.add(wealth_group)
 
             # Don't save Livelihood Strategies from the Data worksheet that are captured in more detail on the
             # Data2 or Data3 worksheets. These strategies have entries in the Data sheet like
@@ -2359,6 +2385,46 @@ def get_annotated_instances_from_dataframe(
             else:
                 summary_df[col] = pd.to_numeric(summary_df[col], errors="coerce").fillna(0)
         summary_df["wealth_group_category"] = summary_df["wealth_group"].apply(lambda x: x[2])
+
+        # Don't add empty Baseline Livelihood Activities for Wealth Groups that don't have any reconciled data in the
+        # Livelihood Summary, e.g. a VP column that is present in the BSS but was never completed.
+        reconciled_wealth_group_categories = set(
+            summary_df.loc[
+                summary_df[["income", "expenditure", "percentage_kcals", "kcals_consumed"]].ne(0).any(axis="columns"),
+                "wealth_group_category",
+            ]
+        )
+        # A BSS can also contain the same Livelihood Strategy on more than one row, so an empty Livelihood Activity
+        # from one row can have the same natural key as a Livelihood Activity with values from another row. Only one
+        # of them passes validation, so don't add an empty Livelihood Activity if its natural key is already used.
+        used_natural_keys = {
+            tuple(livelihood_activity["natural_key"])
+            for livelihood_activity in output.value["LivelihoodActivity"]
+            if not livelihood_activity.get(EMPTY_BASELINE_ACTIVITY)
+        }
+        livelihood_activities = []
+        for livelihood_activity in output.value["LivelihoodActivity"]:
+            if livelihood_activity.get(EMPTY_BASELINE_ACTIVITY):
+                natural_key = tuple(livelihood_activity["natural_key"])
+                if (
+                    livelihood_activity["wealth_group"][2] not in reconciled_wealth_group_categories
+                    or natural_key in used_natural_keys
+                ):
+                    continue
+                used_natural_keys.add(natural_key)
+            livelihood_activities.append(livelihood_activity)
+        output.value["LivelihoodActivity"] = livelihood_activities
+        # Remove the marker, which isn't a model field, and count the empty Baseline Livelihood Activities.
+        num_empty_baseline_livelihood_activities = 0
+        for livelihood_activity in output.value["LivelihoodActivity"]:
+            if livelihood_activity.pop(EMPTY_BASELINE_ACTIVITY, False):
+                num_empty_baseline_livelihood_activities += 1
+        output.metadata["num_livelihood_activities"] = len(output.value["LivelihoodActivity"])
+        output.metadata["num_empty_baseline_livelihood_activities"] = num_empty_baseline_livelihood_activities
+        output.metadata["preview"] = MetadataValue.md(
+            f"```json\n{json.dumps(output.value, indent=4, ensure_ascii=False)}\n```"
+        )
+
         summary_df = (
             summary_df[
                 [

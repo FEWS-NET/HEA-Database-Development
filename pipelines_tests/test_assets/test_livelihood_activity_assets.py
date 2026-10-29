@@ -9,10 +9,13 @@ from baseline.tests.factories import LivelihoodZoneBaselineFactory
 from common.models import UnitOfMeasure
 from common.tests.factories import ClassifiedProductFactory, CountryFactory
 from metadata.models import ActivityLabel
-from metadata.tests.factories import SeasonFactory
+from metadata.tests.factories import SeasonFactory, WealthGroupCategoryFactory
+from pipelines.assets.fixtures import get_fixture_from_instances
 from pipelines.assets.livelihood_activity import (
+    EMPTY_BASELINE_ACTIVITY,
     _get_completeness_dataframe,
     get_all_label_attributes,
+    get_annotated_instances_from_dataframe,
     get_instances_from_dataframe,
     get_label_attributes,
     get_livelihood_activity_label_map,
@@ -20,6 +23,7 @@ from pipelines.assets.livelihood_activity import (
 )
 
 LIVELIHOOD_ACTIVITY = ActivityLabel.LivelihoodActivityType.LIVELIHOOD_ACTIVITY
+LIVELIHOOD_SUMMARY = ActivityLabel.LivelihoodActivityType.LIVELIHOOD_SUMMARY
 
 
 class GetActivityLabelAttributesTestCase(TestCase):
@@ -370,3 +374,233 @@ class GetActivityLabelAttributesTestCase(TestCase):
         self.assertTrue(result.empty)
         self.assertEqual(result.index.names, ["strategy_type", "wealth_group_category"])
         self.assertEqual(list(result.columns), ["recognized", "summary", "unrecognized", "income_completeness"])
+
+
+class EmptyBaselineLivelihoodActivityTestCase(TestCase):
+    """
+    Baseline Livelihood Activities are saved for empty Wealth Groups when another
+    Baseline Wealth Group has data.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
+        country = cls.livelihood_zone_baseline.livelihood_zone.country
+        for purpose in ["MilkProduction", "ButterProduction"]:
+            SeasonFactory(country=country, purpose=purpose, aliases=["season 2"])
+        for code in ["VP", "P", "M"]:
+            WealthGroupCategoryFactory(code=code)
+        for label, additional_identifier in [
+            ("firewood expenditure", "firewood"),
+            ("charcoal expenditure", "charcoal"),
+        ]:
+            ActivityLabel.objects.create(
+                activity_label=label,
+                activity_type=LIVELIHOOD_ACTIVITY,
+                status=ActivityLabel.LabelStatus.OVERRIDE,
+                is_start=True,
+                strategy_type="OtherPurchase",
+                additional_identifier=additional_identifier,
+                attribute="expenditure",
+            )
+        ActivityLabel.objects.create(
+            activity_label="other purchases",
+            activity_type=LIVELIHOOD_SUMMARY,
+            status=ActivityLabel.LabelStatus.OVERRIDE,
+            is_start=True,
+            strategy_type="OtherPurchase",
+            attribute="expenditure",
+        )
+
+        baseline_key = list(cls.livelihood_zone_baseline.natural_key())
+        cls.wealth_group_df = pd.DataFrame(
+            [
+                {
+                    "bss_column": bss_column,
+                    "wealth_group_category": wealth_group_category,
+                    "community": community or None,  # Summary columns have no Community
+                    "natural_key": baseline_key + [wealth_group_category, community],
+                }
+                for bss_column, wealth_group_category, community in [
+                    ("B", "VP", "Community 1"),
+                    ("C", "P", "Community 1"),
+                    ("D", "VP", ""),
+                    ("E", "P", ""),
+                    ("F", "M", ""),
+                    ("G", "P", ""),  # Duplicate summary column for P
+                ]
+            ]
+        )
+        # The fourth header row is the household size (row 40 in the BSS).
+        cls.dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "HH size", "firewood expenditure", "charcoal expenditure"],
+                "B": ["", "", "", 5, 100, 50],
+                "C": ["", "", "", 5, "", ""],
+                "D": ["", "", "", 5, 200, ""],
+                "E": ["", "", "", 5, 0, ""],  # Recorded zero
+                "F": ["", "", "", 5, "", ""],  # Blank cell
+                "G": ["", "", "", 5, "", ""],
+            }
+        )
+
+    def setUp(self):
+        """
+        Clear cached label lookups so that the ActivityLabel overrides created for this test case are used.
+        """
+        get_label_attributes.cache_clear()
+        get_livelihood_activity_label_map.cache_clear()
+
+    def get_baseline_activities(self, livelihood_activities: list[dict], additional_identifier: str) -> dict:
+        """
+        Return the Baseline Livelihood Activities for a Livelihood Strategy, keyed by BSS column.
+        """
+        return {
+            livelihood_activity["bss_column"]: livelihood_activity
+            for livelihood_activity in livelihood_activities
+            if livelihood_activity["livelihood_strategy"][-1] == additional_identifier
+            and livelihood_activity["wealth_group"][3] == ""
+        }
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_empty_baseline_wealth_groups_are_saved(self, mock_get_wealth_group_dataframe):
+        mock_get_wealth_group_dataframe.return_value = self.wealth_group_df
+
+        output = get_instances_from_dataframe(
+            context=Mock(),
+            config=Mock(strict=False),
+            df=self.dataframe,
+            livelihood_zone_baseline=self.livelihood_zone_baseline,
+            activity_type=LIVELIHOOD_ACTIVITY,
+            num_header_rows=4,
+            partition_key="TEST001",
+        )
+        livelihood_activities = output.value["LivelihoodActivity"]
+
+        # The firewood strategy has reconciled data for VP, so P and M are saved too, once each
+        firewood = self.get_baseline_activities(livelihood_activities, "firewood")
+        self.assertEqual(sorted(firewood), ["D", "E", "F"])
+        self.assertEqual(firewood["D"]["expenditure"], 200)
+        self.assertNotIn(EMPTY_BASELINE_ACTIVITY, firewood["D"])
+        self.assertTrue(firewood["E"][EMPTY_BASELINE_ACTIVITY])
+        self.assertTrue(firewood["F"][EMPTY_BASELINE_ACTIVITY])
+
+        # Recorded zeros are kept as 0, but blank cells are stored as null
+        fixture = get_fixture_from_instances({"LivelihoodActivity": list(firewood.values())}).value
+        expenditure = {column: record["fields"]["expenditure"] for column, record in zip(firewood, fixture)}
+        self.assertEqual(expenditure, {"D": 200, "E": 0, "F": None})
+
+        # Community Wealth Groups are not affected
+        community_columns = {
+            livelihood_activity["bss_column"]
+            for livelihood_activity in livelihood_activities
+            if livelihood_activity["wealth_group"][3] != ""
+        }
+        self.assertEqual(community_columns, {"B"})
+
+        # The charcoal strategy only has community data, so it has no Baseline Livelihood Activities (i.e. N/A)
+        self.assertEqual(self.get_baseline_activities(livelihood_activities, "charcoal"), {})
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_no_empty_activities_for_wealth_groups_without_reconciled_data(self, mock_get_wealth_group_dataframe):
+        mock_get_wealth_group_dataframe.return_value = self.wealth_group_df
+        # The Livelihood Summary has reconciled data for VP and P, but not for M
+        summary_dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "other purchases"],
+                "B": ["", "", "", 100],
+                "C": ["", "", "", ""],
+                "D": ["", "", "", 200],
+                "E": ["", "", "", 50],
+                "F": ["", "", "", ""],
+                "G": ["", "", "", ""],
+            }
+        )
+        context = Mock()
+        context.asset_partition_key_for_output.return_value = "~".join(
+            ["Country"] + list(self.livelihood_zone_baseline.natural_key())
+        )
+
+        output = get_annotated_instances_from_dataframe(
+            context,
+            Mock(strict=False),
+            self.dataframe,
+            summary_dataframe,
+            LIVELIHOOD_ACTIVITY,
+            4,
+        )
+
+        firewood = self.get_baseline_activities(output.value["LivelihoodActivity"], "firewood")
+        self.assertEqual(sorted(firewood), ["D", "E"])
+        self.assertEqual(output.metadata["num_empty_baseline_livelihood_activities"], 1)
+        self.assertEqual(output.metadata["num_livelihood_activities"], len(output.value["LivelihoodActivity"]))
+        # The marker isn't a model field, so it is removed
+        for livelihood_activity in output.value["LivelihoodActivity"]:
+            self.assertNotIn(EMPTY_BASELINE_ACTIVITY, livelihood_activity)
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_empty_activities_dont_replace_values_from_another_row(self, mock_get_wealth_group_dataframe):
+        """
+        An empty Livelihood Activity is not added if the same Livelihood Strategy has a value on another BSS row.
+        """
+        mock_get_wealth_group_dataframe.return_value = self.wealth_group_df
+        # A second label for the same Livelihood Strategy, as found in some BSSs for items like "Autre"
+        ActivityLabel.objects.create(
+            activity_label="firewood expenditure (other)",
+            activity_type=LIVELIHOOD_ACTIVITY,
+            status=ActivityLabel.LabelStatus.OVERRIDE,
+            is_start=True,
+            strategy_type="OtherPurchase",
+            additional_identifier="firewood",
+            attribute="expenditure",
+        )
+        dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "HH size", "firewood expenditure", "firewood expenditure (other)"],
+                "B": ["", "", "", 5, "", ""],
+                "C": ["", "", "", 5, "", ""],
+                "D": ["", "", "", 5, "", 300],  # VP only has a value on the second row
+                "E": ["", "", "", 5, 50, ""],
+                "F": ["", "", "", 5, "", ""],
+                "G": ["", "", "", 5, "", ""],
+            }
+        )
+        summary_dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "other purchases"],
+                "B": ["", "", "", ""],
+                "C": ["", "", "", ""],
+                "D": ["", "", "", 300],
+                "E": ["", "", "", 50],
+                "F": ["", "", "", ""],
+                "G": ["", "", "", ""],
+            }
+        )
+        context = Mock()
+        context.asset_partition_key_for_output.return_value = "~".join(
+            ["Country"] + list(self.livelihood_zone_baseline.natural_key())
+        )
+
+        output = get_annotated_instances_from_dataframe(
+            context,
+            Mock(strict=False),
+            dataframe,
+            summary_dataframe,
+            LIVELIHOOD_ACTIVITY,
+            4,
+        )
+
+        firewood = [
+            livelihood_activity
+            for livelihood_activity in output.value["LivelihoodActivity"]
+            if livelihood_activity["livelihood_strategy"][-1] == "firewood"
+        ]
+        expenditure = {
+            livelihood_activity["wealth_group"][2]: livelihood_activity["expenditure"]
+            for livelihood_activity in firewood
+        }
+        # One Livelihood Activity per Wealth Group, and VP keeps its value instead of the empty first row
+        self.assertEqual(len(firewood), 2)
+        self.assertEqual(expenditure, {"VP": 300, "P": 50})
+        # The second row adds an empty Livelihood Activity for P, but P already has a value from the first row
+        self.assertEqual(output.metadata["num_empty_baseline_livelihood_activities"], 0)
