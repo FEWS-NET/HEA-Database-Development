@@ -313,7 +313,7 @@ def remove_unrecorded_zero_values(
 
     This applies the same rule as for the Baseline Livelihood Activities: a zero value in the Summary is a recorded
     zero if another Baseline Wealth Group has a non-zero Summary value for the same Wealth Characteristic (and
-    product) in the BSS. 
+    product) in the BSS.
 
     A zero value is also removed if it has the same natural key as a non-zero value, or as an earlier zero value,
     so that a zero never replaces a recorded value. For example, some DRC BSSs contain hidden rows whose labels have
