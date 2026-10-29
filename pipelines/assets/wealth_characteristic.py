@@ -471,11 +471,10 @@ def wealth_characteristic_instances(
             continue
 
         # Create the WealthGroupCharacteristic records
-        if any(value for value in df.loc[row, "C":]):
+        is_numeric = attributes.get("wealth_characteristic__variable_type") == WealthCharacteristic.VariableType.NUM
+        # Rows for numeric Wealth Characteristics that only contain zeros may still have a recorded Summary zero
+        if any(value or (is_numeric and is_zero_value(value)) for value in df.loc[row, "C":]):
             is_percentage = "percentage" in (attributes.get("wealth_characteristic_id") or "").lower()
-            is_numeric = (
-                attributes.get("wealth_characteristic__variable_type") == WealthCharacteristic.VariableType.NUM
-            )
 
             # The Community and Wealth Group values and the Summary value/min_value/max_value
             # are checked as two independent groups.

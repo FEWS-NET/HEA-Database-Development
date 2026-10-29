@@ -1322,7 +1322,7 @@ def get_instances_from_dataframe(
                         try:
                             percentage_kcals = (
                                 float(livelihood_activity["percentage_kcals"])
-                                if livelihood_activity.get("percentage_kcals")
+                                if livelihood_activity.get("percentage_kcals") not in ("", None)
                                 else None
                             )
                         except (ValueError, TypeError):
@@ -1335,9 +1335,10 @@ def get_instances_from_dataframe(
                         except (ValueError, TypeError):
                             household_size_numeric = None
 
+                        # Keep a recorded 0 percentage_kcals as 0 kcals_consumed, rather than None
                         livelihood_activity["kcals_consumed"] = (
                             percentage_kcals * 2100 * 365 * household_size_numeric
-                            if percentage_kcals and household_size_numeric
+                            if percentage_kcals is not None and household_size_numeric
                             else None
                         )
 
@@ -1459,6 +1460,9 @@ def get_instances_from_dataframe(
                             moved_any = True
                             for field in ["percentage_kcals", "kcals_consumed"]:
                                 milk_activity[field] = butter_activity.pop(field)
+                            # The MilkProduction activity may be an empty Baseline Livelihood Activity, but now it
+                            # has the consumption from ButterProduction, so make sure it is kept.
+                            milk_activity.pop(EMPTY_BASELINE_ACTIVITY, None)
                     if moved_any:
                         # Add the fields to the MilkProduction strategy's attribute_rows
                         for field in ["percentage_kcals", "kcals_consumed"]:
