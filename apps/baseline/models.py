@@ -609,6 +609,10 @@ class LivelihoodZoneBaseline(common_models.Model):
             # Cannot calculate without household size
             return None
 
+        if poor_main_staple_category.baseline_livelihood_activity.price is None:
+            # Cannot calculate without the main staple price, e.g. if the Poor Livelihood Activity is empty in the BSS
+            return None
+
         poor_survival_other_food = (
             LivelihoodProductCategory.objects.filter(
                 basket=LivelihoodProductCategory.ProductBasket.SURVIVAL_OTHER_FOOD,
