@@ -305,6 +305,58 @@ def is_zero_value(value) -> bool:
     return False
 
 
+def remove_unrecorded_zero_values(
+    wealth_group_characteristic_values: list[dict], zero_value_indexes: set[int]
+) -> list[dict]:
+    """
+    Remove the Summary zero values for numeric Wealth Characteristics that don't represent a recorded value.
+
+    This applies the same rule as for the Baseline Livelihood Activities: a zero value in the Summary is a recorded
+    zero if another Baseline Wealth Group has a non-zero Summary value for the same Wealth Characteristic (and
+    product) in the BSS. 
+
+    A zero value is also removed if it has the same natural key as a non-zero value, or as an earlier zero value,
+    so that a zero never replaces a recorded value. For example, some DRC BSSs contain hidden rows whose labels have
+    been removed, and get_bss_dataframe() copies the previous label to them, so their zeros duplicate real values.
+
+    `zero_value_indexes` contains the indexes of the Summary zero values in `wealth_group_characteristic_values`.
+    """
+
+    def get_group(wealth_group_characteristic_value: dict) -> tuple:
+        """
+        Return the Wealth Characteristic and product, which the zero values are checked against.
+        """
+        return (
+            wealth_group_characteristic_value["wealth_characteristic_id"],
+            wealth_group_characteristic_value.get("product_id") or "",
+        )
+
+    non_zero_values = [
+        wealth_group_characteristic_value
+        for i, wealth_group_characteristic_value in enumerate(wealth_group_characteristic_values)
+        if i not in zero_value_indexes
+    ]
+    groups_with_values = {
+        get_group(value)
+        for value in non_zero_values
+        if value["reference_type"] == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY
+    }
+    used_natural_keys = {tuple(value["natural_key"]) for value in non_zero_values}
+
+    result = []
+    for i, wealth_group_characteristic_value in enumerate(wealth_group_characteristic_values):
+        if i in zero_value_indexes:
+            natural_key = tuple(wealth_group_characteristic_value["natural_key"])
+            if (
+                get_group(wealth_group_characteristic_value) not in groups_with_values
+                or natural_key in used_natural_keys
+            ):
+                continue
+            used_natural_keys.add(natural_key)
+        result.append(wealth_group_characteristic_value)
+    return result
+
+
 @asset(partitions_def=bss_instances_partitions_def, io_manager_key="json_io_manager")
 def wealth_characteristic_instances(
     context: AssetExecutionContext,
@@ -379,6 +431,8 @@ def wealth_characteristic_instances(
 
     # Iterate over the rows
     wealth_group_characteristic_values = []
+    # Indexes of the Summary zero values for numeric Wealth Characteristics, so that we can remove the unrecorded ones
+    zero_value_indexes = set()
     last_product_id = None
     for row in df.iloc[num_header_rows:].index:  # Ignore the Wealth Group header rows
         label = prepared_labels[row]
@@ -472,18 +526,22 @@ def wealth_characteristic_instances(
                     else:
                         reference_type = None
 
-                    # Ignore zero values for numeric Wealth Characteristics. The Summary also has a min_value and
-                    # max_value, so only ignore it if they are also zero or blank, e.g. to keep a range of 0-3.
+                    # Ignore zero values for numeric Wealth Characteristics in the Community and Wealth Group
+                    # interviews. Zero values in the Summary are only kept if they are recorded zeros, which is decided
+                    # by remove_unrecorded_zero_values() once we have all the values. The Summary also has a min_value
+                    # and max_value, so it is only a zero value if they are also zero or blank, e.g. a range of 0-3 is
+                    # kept.
+                    is_zero = False
                     if is_numeric:
                         if reference_type == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY:
                             summary_values = [value, df.loc[row, df.columns[-2]], df.loc[row, df.columns[-1]]]
-                            if all(is_zero_value(v) or not str(v).strip() for v in summary_values):
-                                continue
+                            is_zero = is_zero_value(value) and all(
+                                is_zero_value(v) or not str(v).strip() for v in summary_values
+                            )
                         elif is_zero_value(value):
                             continue
 
-                    # Only store Wealth Group Characteristic Values that have a value (which is non-zero for numeric
-                    # Wealth Characteristics, but might be zero for other Wealth Characteristics).
+                    # Only store Wealth Group Characteristic Values that have a value (which might be zero).
                     # Ignore columns where we couldn't determine the reference_type. Even though these are
                     # supposed to be blank columns, they sometimes contain 0 values for some rows, particularly where
                     # the Wealth Characteristic Value for the adjacent columns is also 0.
@@ -559,12 +617,19 @@ def wealth_characteristic_instances(
                             wealth_group_characteristic_value["wealth_group"][3],  # full_name
                         ]
 
+                        if is_zero:
+                            zero_value_indexes.add(len(wealth_group_characteristic_values))
                         wealth_group_characteristic_values.append(wealth_group_characteristic_value)
 
                 except Exception as e:
                     raise RuntimeError(
                         "Unhandled error in %s processing cell 'WB'!%s%s" % (partition_key, column, row)
                     ) from e
+
+    # Keep the Summary zero values for numeric Wealth Characteristics only if they are recorded zeros
+    wealth_group_characteristic_values = remove_unrecorded_zero_values(
+        wealth_group_characteristic_values, zero_value_indexes
+    )
 
     # Build the Wealth Group dataframe that will be used to create the Wealth Group instances
     # A Wealth Group is the intersection of a Wealth Group Category and a Community (including a null Community for
