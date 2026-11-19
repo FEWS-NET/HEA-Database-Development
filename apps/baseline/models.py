@@ -684,6 +684,12 @@ class LivelihoodZoneBaseline(common_models.Model):
     class Meta:
         verbose_name = _("Livelihood Zone Baseline")
         verbose_name_plural = _("Livelihood Zone Baselines")
+        permissions = [
+            (
+                "view_unpublished_livelihoodzonebaseline",
+                _("Can view unpublished Livelihood Zone Baselines and their related data"),
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=("livelihood_zone", "reference_year_end_date"),
