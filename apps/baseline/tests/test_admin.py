@@ -1,9 +1,10 @@
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from bs4 import BeautifulSoup
+from django.contrib import admin
 from django.contrib.admin.sites import AdminSite
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Permission, User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase
@@ -24,6 +25,7 @@ from baseline.admin import (
     LivelihoodZoneBaselineAdmin,
     LivelihoodZoneBaselineCorrectionInlineAdmin,
     MarketPriceAdmin,
+    PublishedBaselineAdminMixin,
     SeasonalActivityAdmin,
     SeasonalActivityOccurrenceAdmin,
     SeasonalProductionPerformanceAdmin,
@@ -37,8 +39,10 @@ from baseline.models import (
     LivelihoodActivity,
     LivelihoodActivityScenario,
     LivelihoodProductCategory,
+    LivelihoodZone,
     LivelihoodZoneBaseline,
     LivelihoodZoneBaselineCorrection,
+    SourceOrganization,
     WealthGroup,
 )
 from baseline.tests.factories import (
@@ -67,6 +71,7 @@ from common.tests.factories import (
     ClassifiedProductFactory,
     CurrencyFactory,
     UnitOfMeasureFactory,
+    UserFactory,
 )
 from metadata.models import LivelihoodStrategyType, WealthGroupCategory
 from metadata.tests.factories import (
@@ -227,6 +232,7 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
     def test_changelist_queryset_eager_loads_bss_metadata(self):
         admin_instance = LivelihoodZoneBaselineAdmin(LivelihoodZoneBaseline, self.site)
         request = RequestFactory().get(self.url)
+        request.user = User.objects.get(username="admin")
 
         with CaptureQueriesContext(connection) as queries:
             baselines = list(
@@ -1191,3 +1197,94 @@ class WealthGroupCharacteristicValueAdminTestCase(TestCase):
                 result_list_str = str(result_list)
                 self.assertIn(str(filter_value[0]), result_list_str)
                 self.assertNotIn(str(filter_value[1]), result_list_str)
+
+
+class PublishedBaselineAdminTestCase(TestCase):
+    """
+    Test that the Admin hides unpublished Livelihood Zone Baselines and their related data from staff users.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        """
+        Create published, future-dated and undated baselines with related data, a staff user and a superuser.
+        """
+        today = datetime.now(timezone.utc).date()
+        published_baselines = [
+            LivelihoodZoneBaselineFactory(publication_date=today - timedelta(days=365)),
+            LivelihoodZoneBaselineFactory(publication_date=today),
+        ]
+        cls.unpublished_baseline = LivelihoodZoneBaselineFactory(publication_date=None)
+        unpublished_baselines = [
+            cls.unpublished_baseline,
+            LivelihoodZoneBaselineFactory(publication_date=today + timedelta(days=30)),
+        ]
+        cls.published_ids = {baseline.pk for baseline in published_baselines}
+        cls.all_ids = cls.published_ids | {baseline.pk for baseline in unpublished_baselines}
+        for baseline in published_baselines + unpublished_baselines:
+            # Also creates a Community, Wealth Group and Livelihood Strategy for each baseline
+            WealthGroupCharacteristicValueFactory(wealth_group__livelihood_zone_baseline=baseline)
+            KeyParameterFactory(livelihood_strategy__livelihood_zone_baseline=baseline)
+            CommunityCropProductionFactory(community__livelihood_zone_baseline=baseline)
+
+        # A staff user that can view all baseline data, but not unpublished baselines
+        cls.staff_user = UserFactory(is_superuser=False, is_staff=True)
+        cls.staff_user.user_permissions.add(
+            *Permission.objects.filter(content_type__app_label="baseline", codename__startswith="view_").exclude(
+                codename="view_unpublished_livelihoodzonebaseline"
+            )
+        )
+        cls.superuser = UserFactory(is_superuser=True, is_staff=True)
+
+    def get_baseline_ids(self, model_admin, user) -> set[int]:
+        """
+        Return the ids of the baselines that the rows in the admin queryset belong to.
+        """
+        request = RequestFactory().get("/")
+        request.user = user
+        path = f"{model_admin.baseline_lookup}__pk" if model_admin.baseline_lookup else "pk"
+        return set(model_admin.get_queryset(request).values_list(path, flat=True))
+
+    def test_staff_user_only_sees_published_baselines_and_superuser_sees_all(self):
+        """
+        Staff users only see published baselines and their related data, while superusers see everything.
+        """
+        baseline_model_admins = [
+            model_admin
+            for model, model_admin in admin.site._registry.items()
+            if model._meta.app_label == "baseline" and model not in (SourceOrganization, LivelihoodZone)
+        ]
+        for model_admin in baseline_model_admins:
+            with self.subTest(model_admin=type(model_admin).__name__):
+                self.assertIsInstance(model_admin, PublishedBaselineAdminMixin)
+                superuser_ids = self.get_baseline_ids(model_admin, self.superuser)
+                # Staff users see exactly the published part of what superusers see
+                self.assertEqual(
+                    self.get_baseline_ids(model_admin, self.staff_user), superuser_ids & self.published_ids
+                )
+                if model_admin.model in (LivelihoodZoneBaseline, WealthGroup, KeyParameter, CommunityCropProduction):
+                    self.assertEqual(superuser_ids, self.all_ids)
+
+        # The changelist, change and home pages behave the same way
+        changelist_url = reverse("admin:baseline_livelihoodzonebaseline_changelist")
+        change_url = reverse("admin:baseline_livelihoodzonebaseline_change", args=[self.unpublished_baseline.pk])
+        self.client.force_login(self.staff_user)
+        response = self.client.get(changelist_url)
+        self.assertEqual({obj.pk for obj in response.context["cl"].result_list}, self.published_ids)
+        # The Admin redirects to the index page when the object is not in the queryset
+        self.assertRedirects(self.client.get(change_url), reverse("admin:index"))
+        # The dashboard stats count one Wealth Group Characteristic Value per baseline
+        self.assertEqual(self.get_dashboard_stats()[:2], ["2", "2"])
+        self.client.force_login(self.superuser)
+        response = self.client.get(changelist_url)
+        self.assertEqual({obj.pk for obj in response.context["cl"].result_list}, self.all_ids)
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+        self.assertEqual(self.get_dashboard_stats()[:2], ["4", "4"])
+
+    def get_dashboard_stats(self) -> list[str]:
+        """
+        Return the numbers shown in the dashboard stats bar on the Admin home page for the logged-in user.
+        """
+        response = self.client.get(reverse("admin:index"))
+        soup = BeautifulSoup(response.content, "html.parser")
+        return [stat.get_text(strip=True) for stat in soup.select(".dashboard-stats .stat-number")]
