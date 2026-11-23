@@ -97,3 +97,185 @@
 .pipeline-status__heatmap .nsewdrag {
     cursor: pointer;
 }
+
+.pipeline-status__banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin: 0 0 16px;
+    padding: 8px 12px;
+    border: 1px solid var(--hairline-color);
+    border-radius: 4px;
+    color: var(--body-quiet-color);
+}
+
+.pipeline-status__banner--warning {
+    border-color: var(--message-warning-bg);
+    background-color: var(--message-warning-bg);
+    color: var(--body-fg);
+}
+
+.pipeline-status__banner form {
+    margin: 0;
+}
+
+.pipeline-status__refresh-state,
+.pipeline-status__reload {
+    margin-left: 8px;
+    font-weight: 600;
+}
+
+.pipeline-status__section {
+    margin-top: 24px;
+}
+
+.pipeline-status__meta {
+    color: var(--body-quiet-color);
+}
+
+.pipeline-status__table-wrapper {
+    overflow-x: auto;
+    margin-bottom: 8px;
+}
+
+.pipeline-status__table-wrapper table {
+    width: 100%;
+}
+
+.pipeline-status table tr.selected td {
+    background-color: var(--selected-row);
+}
+
+.pipeline-status__bar-column {
+    min-width: 160px;
+}
+
+.pipeline-status__bar {
+    display: flex;
+    width: 100%;
+    height: 14px;
+    overflow: hidden;
+    border-radius: 3px;
+    background-color: var(--hairline-color);
+}
+
+.pipeline-status__bar span {
+    display: block;
+    height: 100%;
+}
+
+a.pipeline-status__metric {
+    border-left-width: 6px;
+    color: var(--body-fg);
+    text-decoration: none;
+}
+
+a.pipeline-status__metric:hover,
+a.pipeline-status__metric:focus {
+    background-color: var(--darkened-bg);
+}
+
+.pipeline-status__metric--active {
+    outline: 2px solid var(--link-fg);
+}
+
+.pipeline-status__chart {
+    max-width: 900px;
+}
+
+.pipeline-status__chart .nsewdrag {
+    cursor: pointer;
+}
+
+.pipeline-status__error {
+    max-width: 480px;
+    font-family: var(--font-family-monospace);
+    font-size: 12px;
+    white-space: normal;
+    word-break: break-word;
+}
+
+.pipeline-status__launch-form {
+    display: inline;
+    margin: 0;
+}
+
+.pipeline-status__launch {
+    margin: 12px 0;
+}
+
+.pipeline-status__partition {
+    padding: 0 16px 16px;
+    border: 1px solid var(--hairline-color);
+    border-radius: 4px;
+    scroll-margin-top: 16px;
+}
+
+.pipeline-status__failure {
+    margin: 12px 0;
+    padding: 8px 12px;
+    border-left: 4px solid #c72a1c;
+    background-color: var(--darkened-bg);
+}
+
+.pipeline-status__failure pre,
+.pipeline-status__partition details pre {
+    max-height: 400px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.pipeline-status__error-message {
+    font-weight: 600;
+}
+
+.pipeline-status__run {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 8px;
+    background-color: #c2c7d0;
+    color: #000000;
+    font-size: 11px;
+}
+
+.pipeline-status__run--success {
+    background-color: #2ecc81;
+}
+
+.pipeline-status__run--failure {
+    background-color: #c72a1c;
+    color: #ffffff;
+}
+
+.pipeline-status__run--started,
+.pipeline-status__run--starting,
+.pipeline-status__run--queued {
+    background-color: #4f43dd;
+    color: #ffffff;
+}
+
+.pipeline-status__pager {
+    display: flex;
+    gap: 16px;
+    margin: 8px 0 16px;
+}
+
+.pipeline-status__badge--complete {
+    background-color: #2ecc81;
+}
+
+.pipeline-status__badge--incomplete {
+    background-color: #f2a93b;
+}
+
+.pipeline-status__badge--not-started {
+    background-color: #c2c7d0;
+}
+
+.pipeline-status__requested {
+    color: var(--body-quiet-color);
+    font-style: italic;
+}

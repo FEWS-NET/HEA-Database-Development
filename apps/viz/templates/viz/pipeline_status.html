@@ -10,106 +10,306 @@
 {% block breadcrumbs %}
 <div class="breadcrumbs">
     <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
-    &rsaquo; <a href="{% url 'viz:pipeline_status_index' %}">{% translate 'Pipeline Status' %}</a>
-    &rsaquo; {{ title }}
+    &rsaquo; <a href="{% url 'viz:pipeline_status' %}">{% translate 'Pipeline Status' %}</a>
+    {% if snapshot %}&rsaquo; <a href="?pipeline={{ snapshot.slug|urlencode }}">{{ snapshot.label }}</a>{% endif %}
+    {% if partition_key %}&rsaquo; {{ partition_key }}{% endif %}
 </div>
 {% endblock %}
 
 {% block content %}
-<div class="pipeline-status">
-    <p class="pipeline-status__updated">
-        {% blocktranslate with terminal_asset=pipeline.terminal_asset asset_count=pipeline.asset_keys|length updated=updated|date:"Y-m-d H:i:s T" %}Status of the {{ asset_count }} assets in the pipeline for {{ terminal_asset }}, as at {{ updated }}.{% endblocktranslate %}
-    </p>
+<div class="pipeline-status" id="pipeline-status"
+     data-snapshot-url="{{ snapshot_url }}"
+     data-updated="{% if index.updated %}{{ index.updated.isoformat }}{% endif %}"
+     data-auto-reload="{% if refresh_requested or has_pending_launches or not index %}true{% endif %}">
 
-    <form class="pipeline-status__filters" method="get">
-        {% if pipeline.group_label and groups %}
+    {# Snapshot freshness and refresh #}
+    <div class="pipeline-status__banner{% if is_stale %} pipeline-status__banner--warning{% endif %}">
         <div>
-            <label for="id_group">{{ pipeline.group_label }}</label>
-            <select id="id_group" name="group">
-                <option value="">{% translate 'All' %}</option>
-                {% for group in groups %}
-                <option value="{{ group }}"{% if group == selected_group %} selected{% endif %}>{{ group }}</option>
+            {% if index %}
+            {% blocktranslate with age=oldest_update|timesince:now %}Snapshot taken {{ age }} ago.{% endblocktranslate %}
+            {% if is_stale %}
+            <strong>{% translate 'The snapshot is out of date: check that the Dagster daemon and the pipeline_status_sensor are running.' %}</strong>
+            {% endif %}
+            {% else %}
+            {% blocktranslate %}There is no snapshot yet. The pipeline_status_sensor builds one within a minute, and this page reloads when it is ready.{% endblocktranslate %}
+            {% endif %}
+            <span class="pipeline-status__refresh-state" id="pipeline-status-refresh-state">
+                {% if refresh_requested %}{% translate 'Refresh requested, waiting for the sensor…' %}{% endif %}
+            </span>
+            <a href="#" class="pipeline-status__reload" id="pipeline-status-reload" hidden>{% translate 'Newer data is available: reload' %}</a>
+        </div>
+        <form method="post" action="{{ refresh_url }}">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ current_url }}">
+            <input type="submit" value="{% translate 'Refresh now' %}"{% if refresh_requested %} disabled{% endif %}>
+        </form>
+    </div>
+    {% for slug, error in index.errors.items %}
+    <p class="errornote">{% blocktranslate %}The last refresh of {{ slug }} failed, so it shows an older snapshot: {{ error }}{% endblocktranslate %}</p>
+    {% endfor %}
+
+    {# Pipelines overview #}
+    {% if pipelines %}
+    <div class="pipeline-status__table-wrapper">
+        <table class="pipeline-status__pipelines">
+            <thead>
+                <tr>
+                    <th>{% translate 'Pipeline' %}</th>
+                    <th>{% translate 'Partitions' %}</th>
+                    <th class="pipeline-status__bar-column">{% translate 'Status' %}</th>
+                    <th>{% translate 'Failed' %}</th>
+                    <th>{% translate 'Complete' %}</th>
+                    <th>{% translate 'Latest run' %}</th>
+                    <th>{% translate 'Last materialized' %}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for pipeline in pipelines %}
+                <tr{% if pipeline.overview.slug == selected_pipeline %} class="selected"{% endif %}>
+                    <td><a href="{{ pipeline.url }}">{{ pipeline.overview.label }}</a><br><small>{{ pipeline.overview.terminal_asset }} &middot; {% blocktranslate count counter=pipeline.overview.asset_count %}{{ counter }} asset{% plural %}{{ counter }} assets{% endblocktranslate %}</small></td>
+                    <td>{{ pipeline.overview.partition_count }}</td>
+                    <td>{% include "viz/includes/pipeline_status_bar.html" with segments=pipeline.overview.status_bar %}</td>
+                    <td>{{ pipeline.overview.failed_count }}</td>
+                    <td>{{ pipeline.overview.percent_complete|floatformat:0 }}%</td>
+                    <td>{% include "viz/includes/pipeline_status_run.html" with run=pipeline.overview.latest_run %}</td>
+                    <td>
+                        {% with materialization=pipeline.overview.last_materialization %}
+                        {% if materialization %}<a href="{{ materialization.run_url }}" title="{{ materialization.partition_key }}">{{ materialization.timestamp|timesince:now }} {% translate 'ago' %}</a>{% else %}&mdash;{% endif %}
+                        {% endwith %}
+                    </td>
+                </tr>
                 {% endfor %}
-            </select>
-        </div>
-        {% endif %}
-        <div>
-            <label for="id_status">{% translate 'Partition status' %}</label>
-            <select id="id_status" name="status">
-                <option value="">{% translate 'All statuses' %}</option>
-                {% for status in partition_statuses %}
-                <option value="{{ status }}"{% if status == selected_status %} selected{% endif %}>{{ status }}</option>
-                {% endfor %}
-            </select>
-        </div>
-        <div>
-            <input type="submit" value="{% translate 'Filter' %}">
-        </div>
-    </form>
-
-    <section class="pipeline-status__metrics" aria-label="{% translate 'Partition status summary' %}">
-        <div class="pipeline-status__metric">
-            {% translate 'Partitions' %}<strong>{{ partition_count }}</strong>
-        </div>
-        {% for status_count in status_counts %}
-        <div class="pipeline-status__metric">
-            {{ status_count.status }}<strong>{{ status_count.count }}</strong>
-        </div>
-        {% endfor %}
-    </section>
-
-    <h2>{% translate 'Failing partitions' %}</h2>
-    {% if failures %}
-    <table>
-        <thead>
-            <tr>
-                <th>{% translate 'Partition' %}</th>
-                <th>{% translate 'Failed at' %}</th>
-            </tr>
-        </thead>
-        <tbody>
-            {% for failure in failures %}
-            <tr>
-                <td><a href="{{ failure.url }}">{{ failure.partition_key }}</a></td>
-                <td>
-                    {% for root_failure in failure.root_failures %}
-                    <a href="{{ root_failure.url }}">{{ root_failure.asset_key }}</a>{% if not forloop.last %}, {% endif %}
-                    {% endfor %}
-                </td>
-            </tr>
-            {% endfor %}
-        </tbody>
-    </table>
-    {% else %}
-    <p>{% translate 'No partitions have failed.' %}</p>
+            </tbody>
+        </table>
+    </div>
     {% endif %}
 
-    <h2>{% translate 'Asset status by partition' %}</h2>
-    {% if heatmap %}
-    <p>{% translate 'Click a partition to see the status of each asset for that partition.' %}</p>
-    <div class="pipeline-status__legend">
-        {% for item in legend %}
-        <span><span class="pipeline-status__swatch" style="background-color: {{ item.color }}"></span>{{ item.status }}</span>
-        {% endfor %}
-    </div>
-    <div id="pipeline-status-heatmap" class="pipeline-status__heatmap"></div>
-    {{ heatmap|json_script:"pipeline-status-heatmap-data" }}
-    {{ partition_url|json_script:"pipeline-status-partition-url" }}
-    <script src="https://cdn.plot.ly/plotly-3.1.0.min.js"></script>
-    <script>
-        (function () {
-            const target = document.getElementById("pipeline-status-heatmap");
-            const data = JSON.parse(document.getElementById("pipeline-status-heatmap-data").textContent);
-            const partitionUrl = JSON.parse(document.getElementById("pipeline-status-partition-url").textContent);
-            Plotly.newPlot(target, data.data, data.layout, {displayModeBar: false, responsive: true});
-            target.on("plotly_click", function (event) {
-                const partitionKey = event.points[0].y;
-                window.location.href = partitionUrl.replace("PARTITION_KEY", encodeURIComponent(partitionKey));
-            });
-        }());
-    </script>
-    {% else %}
-    <p>{% translate 'No partitions match the selected filters.' %}</p>
+    {% if snapshot %}
+    {# Pipeline detail #}
+    <section class="pipeline-status__section" aria-labelledby="pipeline-heading">
+        <h2 id="pipeline-heading">{{ snapshot.label }}</h2>
+        <p class="pipeline-status__meta">
+            {% translate 'Latest run' %}: {% include "viz/includes/pipeline_status_run.html" with run=snapshot.latest_run %}
+            &middot; {% translate 'Last materialized' %}:
+            {% if snapshot.last_materialization %}
+            <a href="{{ snapshot.last_materialization.run_url }}">{{ snapshot.last_materialization.timestamp|date:"Y-m-d H:i T" }}</a>
+            ({{ snapshot.last_materialization.partition_key }})
+            {% else %}&mdash;{% endif %}
+            &middot; {% translate 'Open in Dagster' %}:
+            <a href="{{ terminal_asset_url }}">{% translate 'partitions' %}</a>,
+            <a href="{{ lineage_url }}">{% translate 'lineage' %}</a>
+        </p>
+
+        <section class="pipeline-status__metrics" aria-label="{% translate 'Partition status summary' %}">
+            {% for kpi in kpis %}
+            <a class="pipeline-status__metric{% if kpi.is_active %} pipeline-status__metric--active{% endif %}" href="{{ kpi.url }}" style="border-left-color: {{ kpi.color }}">
+                {{ kpi.status }}<strong>{{ kpi.count }}</strong>
+            </a>
+            {% endfor %}
+        </section>
+
+        <form class="pipeline-status__filters" method="get">
+            <input type="hidden" name="pipeline" value="{{ snapshot.slug }}">
+            {% if selected_asset %}<input type="hidden" name="asset" value="{{ selected_asset }}">{% endif %}
+            {% if snapshot.group_label and groups %}
+            <div>
+                <label for="id_group">{{ snapshot.group_label }}</label>
+                <select id="id_group" name="group">
+                    <option value="">{% translate 'All' %}</option>
+                    {% for group in groups %}
+                    <option value="{{ group }}"{% if group == selected_group %} selected{% endif %}>{{ group }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            <div>
+                <label for="id_status">{% translate 'Partition status' %}</label>
+                <select id="id_status" name="status">
+                    <option value="">{% translate 'All statuses' %}</option>
+                    {% for status in partition_statuses %}
+                    <option value="{{ status }}"{% if status == selected_status %} selected{% endif %}>{{ status }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <input type="submit" value="{% translate 'Filter' %}">
+            </div>
+        </form>
+
+        {% if root_failure_chart %}
+        <h3>{% translate 'Root failures by asset' %}</h3>
+        <p class="help">{% translate 'Failed partitions only. Click a bar to list the partitions that failed at that asset.' %}</p>
+        <div id="pipeline-status-root-failures" class="pipeline-status__chart"></div>
+        {{ root_failure_chart|json_script:"pipeline-status-root-failures-data" }}
+        {% endif %}
+
+        <h3 id="failures">{% translate 'Failing partitions' %}
+            {% if selected_asset %}<small>{% blocktranslate %}at {{ selected_asset }}{% endblocktranslate %} &middot; <a href="{{ clear_asset_url }}">{% translate 'show all' %}</a></small>{% endif %}
+        </h3>
+        {% if failures %}
+        <div class="pipeline-status__table-wrapper">
+            <table class="pipeline-status__failures">
+                <thead>
+                    <tr>
+                        <th>{% translate 'Partition' %}</th>
+                        {% if snapshot.group_label %}<th>{{ snapshot.group_label }}</th>{% endif %}
+                        <th>{% translate 'Failed at' %}</th>
+                        <th>{% translate 'Error' %}</th>
+                        <th>{% translate 'Run' %}</th>
+                        <th>{% translate 'Re-run' %}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for failure in failures %}
+                    <tr{% if failure.partition_key == partition_key %} class="selected"{% endif %}>
+                        <td><a href="{{ failure.url }}">{{ failure.partition_key }}</a></td>
+                        {% if snapshot.group_label %}<td>{{ failure.group }}</td>{% endif %}
+                        <td>
+                            {% for root_failure in failure.root_failures %}
+                            <a href="{{ root_failure.url }}">{{ root_failure.asset_key }}</a>{% if not forloop.last %}, {% endif %}
+                            {% endfor %}
+                        </td>
+                        <td class="pipeline-status__error" title="{{ failure.error|default:'' }}">{{ failure.error|default:"—"|truncatechars:160 }}</td>
+                        <td>{% if failure.run_url %}<a href="{{ failure.run_url }}">{% translate 'View run' %}</a>{% else %}&mdash;{% endif %}</td>
+                        <td>{% include "viz/includes/pipeline_status_launch.html" with partition=failure.partition_key label=_("Re-run") %}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "viz/includes/pipeline_status_pager.html" with page=failures_page urls=failures_page_urls %}
+        {% else %}
+        <p>{% translate 'No partitions that match the selected filters have failed.' %}</p>
+        {% endif %}
+
+        {% if partition_key %}
+        {# Partition detail #}
+        <section class="pipeline-status__section pipeline-status__partition" id="partition" aria-labelledby="partition-heading">
+            <h3 id="partition-heading">{{ partition_key }}
+                <small><a href="{{ close_partition_url }}">{% translate 'close' %}</a></small>
+            </h3>
+            <p>
+                {% translate 'Status' %}:
+                <span class="pipeline-status__badge pipeline-status__badge--{{ partition_status|slugify }}">{{ partition_status }}</span>
+                &middot; <a href="{{ partition_runs_url }}">{% translate 'All runs for this partition in Dagster' %}</a>
+            </p>
+            {% if can_launch %}
+            <div class="pipeline-status__launch">
+                {% blocktranslate count counter=launch_assets|length with first=launch_assets.0 %}Materialize {{ counter }} asset from {{ first }}{% plural %}Materialize {{ counter }} assets from {{ first }} onwards{% endblocktranslate %}:
+                {% include "viz/includes/pipeline_status_launch.html" with partition=partition_key label=_("Launch run") %}
+            </div>
+            {% endif %}
+
+            {% for asset in root_failures %}
+            <div class="pipeline-status__failure">
+                <strong>{% translate 'Failed at' %} <a href="{{ asset.url }}">{{ asset.asset_key }}</a></strong>
+                {% if asset.latest_run %}&middot; <a href="{{ asset.latest_run.url }}">{% translate 'View run' %}</a>{% endif %}
+                {% if asset.failure %}
+                <pre class="pipeline-status__error-message">{{ asset.failure.message }}</pre>
+                {% if asset.failure.stack %}
+                <details>
+                    <summary>{% translate 'Stack trace' %}</summary>
+                    <pre>{{ asset.failure.stack }}</pre>
+                </details>
+                {% endif %}
+                {% endif %}
+            </div>
+            {% endfor %}
+
+            {% if graph_svg %}
+            <div class="pipeline-status__graph">
+                {{ graph_svg|safe }}
+            </div>
+            {% else %}
+            <p>{% translate 'The asset graph is not available because Graphviz is not installed.' %}</p>
+            {% endif %}
+
+            <div class="pipeline-status__table-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>{% translate 'Asset' %}</th>
+                            <th>{% translate 'Status' %}</th>
+                            <th>{% translate 'Last materialized' %}</th>
+                            <th>{% translate 'Latest run' %}</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for asset in assets %}
+                        <tr>
+                            <td{% if asset.is_root_failure %} class="pipeline-status__root-failure"{% endif %}>
+                                <a href="{{ asset.url }}">{{ asset.asset_key }}</a>
+                            </td>
+                            <td><span class="pipeline-status__badge pipeline-status__badge--{{ asset.status|slugify }}">{{ asset.status }}</span></td>
+                            <td>
+                                {% if asset.last_materialized_run_url %}
+                                <a href="{{ asset.last_materialized_run_url }}">{{ asset.last_materialized|date:"Y-m-d H:i:s T" }}</a>
+                                {% else %}&mdash;{% endif %}
+                            </td>
+                            <td>{% include "viz/includes/pipeline_status_run.html" with run=asset.latest_run %}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            <h4>{% translate 'Recent runs for this partition' %}</h4>
+            {% if partition_runs %}
+            <div class="pipeline-status__table-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>{% translate 'Run' %}</th>
+                            <th>{% translate 'Job' %}</th>
+                            <th>{% translate 'Status' %}</th>
+                            <th>{% translate 'Started' %}</th>
+                            <th>{% translate 'Ended' %}</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for run in partition_runs %}
+                        <tr>
+                            <td><a href="{{ run.url }}"><code>{{ run.run_id|truncatechars:9 }}</code></a></td>
+                            <td>{{ run.job_name }}</td>
+                            <td><span class="pipeline-status__run pipeline-status__run--{{ run.status|lower }}">{{ run.status|title }}</span></td>
+                            <td>{{ run.start_time|date:"Y-m-d H:i:s T"|default:"—" }}</td>
+                            <td>{{ run.end_time|date:"Y-m-d H:i:s T"|default:"—" }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <p>{% translate 'There are no runs for this partition.' %}</p>
+            {% endif %}
+        </section>
+        {% endif %}
+
+        <h3 id="heatmap">{% translate 'Asset status by partition' %}</h3>
+        {% if heatmap %}
+        <p class="help">
+            {% blocktranslate with start=heatmap_page.start_index end=heatmap_page.end_index count=partition_count %}Partitions {{ start }}–{{ end }} of {{ count }}. Click a partition to see the status of each asset for that partition.{% endblocktranslate %}
+        </p>
+        <div class="pipeline-status__legend">
+            {% for item in legend %}
+            <span><span class="pipeline-status__swatch" style="background-color: {{ item.color }}"></span>{{ item.status }}</span>
+            {% endfor %}
+        </div>
+        <div id="pipeline-status-heatmap" class="pipeline-status__heatmap"></div>
+        {{ heatmap|json_script:"pipeline-status-heatmap-data" }}
+        {{ partition_url|json_script:"pipeline-status-partition-url" }}
+        {% include "viz/includes/pipeline_status_pager.html" with page=heatmap_page urls=heatmap_page_urls %}
+        {% else %}
+        <p>{% translate 'No partitions match the selected filters.' %}</p>
+        {% endif %}
+    </section>
+    {% elif index and not pipelines %}
+    <p>{% translate 'No pipelines are monitored.' %}</p>
     {% endif %}
 </div>
+
+{% if heatmap or root_failure_chart %}
+<script src="https://cdn.plot.ly/plotly-3.1.0.min.js"></script>
+{% endif %}
+<script src="{% static 'viz/js/pipeline_status.js' %}"></script>
 {% endblock %}

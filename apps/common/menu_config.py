@@ -608,7 +608,7 @@ ADMIN_MENU_CONFIG = [
                 "items": [
                     {
                         "label": _("Pipeline Status"),
-                        "url_name": "viz:pipeline_status_index",
+                        "url_name": "viz:pipeline_status",
                         "perm": "common.access_dagster_ui",
                     },
                 ],

@@ -103,7 +103,7 @@ from .resources import (
     JSONIOManager,
     PickleIOManager,
 )
-from .sensors import bss_instance_sensor
+from .sensors import bss_instance_sensor, pipeline_status_sensor
 
 # Register our gdrivefs fork as the handler for gdrive:// paths. Newer fsspec releases (including the 2026.9.0
 # required by HEA-1491) map gdrive:// to the `gdrive_fsspec` module, which the fork does not provide, so without
@@ -199,5 +199,5 @@ defs = Definitions(
         "dataframe_csv_io_manager": DataFrameCSVIOManager(base_path=EnvVar("DAGSTER_ASSET_BASE_PATH")),
         "dataframe_excel_io_manager": DataFrameExcelIOManager(base_path=EnvVar("DAGSTER_ASSET_BASE_PATH")),
     },
-    sensors=[bss_instance_sensor],
+    sensors=[bss_instance_sensor, pipeline_status_sensor],
 )
