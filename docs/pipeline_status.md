@@ -25,10 +25,9 @@ Browser ── Django view ── reads Redis only ──> overview, KPIs, chart
                        └─ writes a request ────> "Refresh now", "Re-run" / "Launch run"
 ```
 
-- **Monitored pipelines** are opted in with `pipeline_status` metadata on the terminal asset (today only
-  `imported_baseline`, labelled "BSS import"). The pipeline is the terminal asset and every upstream asset with the
-  same partitions definition. HEA's jobs are slices of this chain (`import_baseline_from_fixture` selects only
-  `imported_baseline`), so pipelines are not discovered from jobs.
+- **Monitored pipelines** are opted in with `pipeline_status` metadata on the terminal asset, see
+  [Monitoring a pipeline](#monitoring-a-pipeline). HEA's jobs are slices of this chain
+  (`import_baseline_from_fixture` selects only `imported_baseline`), so pipelines are not discovered from jobs.
 - **The sensor only requests runs that users asked for.** Its tick history in the Dagster UI shows what it refreshed
   and launched, and why, e.g. `Refreshed imported_baseline (2 run(s) updated) in 4.2s`. It is `RUNNING` by default.
   The daemon never evaluates a sensor concurrently with itself, so refreshes don't overlap and no lock is needed.
@@ -51,7 +50,29 @@ Browser ── Django view ── reads Redis only ──> overview, KPIs, chart
 
 Partition status takes the first rule that matches: any asset In Progress → **In Progress**; any asset Failed →
 **Failed**; terminal asset Materialized → **Complete**; every asset Missing → **Not Started**; otherwise
-**Incomplete**. A **root failure** is a Failed asset without a Failed parent.
+**Incomplete**. A **root failure** is a Failed asset without a Failed parent. Dagster marks every asset downstream of
+a failed step as Failed too, so the root failures show where the partition actually broke.
+
+## Monitoring a pipeline
+
+Add `pipeline_status` metadata to the pipeline's terminal asset, which must be partitioned. Today only
+`imported_baseline` is monitored:
+
+```python
+@asset(
+    partitions_def=bss_instances_partitions_def,
+    metadata={"pipeline_status": {"label": "BSS import", "group_label": "Country", "group_separator": "~"}},
+)
+def imported_baseline(...):
+```
+
+The pipeline is the terminal asset plus every upstream asset with the same partitions definition, so for
+`imported_baseline` it runs from `corrected_files`. All the keys are optional: `label` defaults to the asset key, and
+if `group_separator` is set then the partitions can be filtered by the part of the partition key before the first
+separator, e.g. the country `Mali` in `Mali~ML02~2020-06-30`. `group_label` names that filter and its column in the
+failures table. Dynamic, static and
+time window partitions are supported. A sensor must also target the new pipeline, see **The sensor's target**
+above.
 
 ## What the page shows
 
@@ -66,7 +87,7 @@ automatically.
 | Pipeline | Latest run and last materialization, links to the terminal asset's partitions and lineage in Dagster, KPI cards that filter by status, group and status filters. |
 | Root failures by asset | Failed partitions only. Clicking a bar filters the failures table to partitions that failed at that asset. |
 | Failing partitions | Partition, group, root failures (linked to Dagster), error, run link, **Re-run**. 50 per page. |
-| Partition | Opened from the failures table or the heatmap. Status, each root failure with its live error and stack trace, the Graphviz asset graph, assets with last materialization and latest run status, the 10 latest runs, and **Launch run**. |
+| Partition | Opened from the failures table or the heatmap. Status, each root failure with its live error and stack trace, the Graphviz asset graph, assets with last materialization and latest run status, the 10 latest runs, and **Launch run**. For BSS import partitions, a link to the [BSS Viewer](../README.md#bss-viewer) to inspect the original and corrected BSS. |
 | Heatmap | Partitions × assets, 200 partitions per page. |
 
 ## Code map
@@ -87,6 +108,7 @@ automatically.
 | Stale-snapshot warning | As above. The last snapshot stays in Redis for 24 hours. |
 | A refresh error under the banner | That pipeline failed to refresh and shows its previous snapshot. The sensor tick and the daemon log have the traceback. |
 | "Run requested" but no run starts | The sensor's latest tick says whether it launched or ignored the request, and why. Requests expire after an hour. |
+| No asset graph in the partition section | The web server needs the Graphviz `dot` executable, which is installed in the application Docker image. |
 | Code change not visible | Restart `dagster_daemon` and `dagster_webserver`, which load the sensor code at startup. Increment `CACHE_VERSION` in `snapshots.py` if the snapshot classes changed. |
 
 A full refresh of `imported_baseline` (27 assets, 208 partitions, 90 failed) takes about 4–5 s locally and produces
