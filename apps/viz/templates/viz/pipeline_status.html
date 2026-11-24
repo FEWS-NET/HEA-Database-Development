@@ -192,6 +192,7 @@
                 {% translate 'Status' %}:
                 <span class="pipeline-status__badge pipeline-status__badge--{{ partition_status|slugify }}">{{ partition_status }}</span>
                 &middot; <a href="{{ partition_runs_url }}">{% translate 'All runs for this partition in Dagster' %}</a>
+                {% if bss_viewer_url %}&middot; <a href="{{ bss_viewer_url }}">{% translate 'View the BSS' %}</a>{% endif %}
             </p>
             {% if can_launch %}
             <div class="pipeline-status__launch">
