@@ -7,37 +7,26 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, override_settings
 
 from pipelines import defs
-from pipelines.sensors import build_pipeline_status_sensor
-from viz.snapshots import (
-    MAX_SNAPSHOT_AGE,
+from pipelines.sensors import pipeline_status_sensor
+from pipelines.status import (
     RUN_UPDATE_OVERLAP,
-    clear_refresh_request,
-    get_index,
-    get_launch_requests,
-    get_pipelines_to_refresh,
-    get_refresh_requested,
-    get_snapshot,
-    refresh_snapshots,
-    request_launch,
-    request_refresh,
-)
-from viz.status import (
-    AssetStatus,
-    PartitionStatus,
     build_snapshot,
-    get_asset_partition_details,
-    get_asset_status_dataframe,
-    get_assets_to_launch,
-    get_dagster_asset_partition_url,
-    get_dagster_partition_runs_url,
-    get_failure_info,
+    get_error_message,
     get_monitored_pipeline,
     get_monitored_pipelines,
-    get_partition_runs,
     get_partition_status,
-    get_partition_summary_dataframe,
+    get_pipelines_to_refresh,
     get_root_failures,
     get_upstream_asset_keys,
+    refresh_snapshots,
+)
+from viz.snapshots import (
+    INDEX_KEY,
+    MAX_SNAPSHOT_AGE,
+    AssetStatus,
+    PartitionStatus,
+    get_index,
+    get_snapshot,
 )
 
 LOCMEM_CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -124,9 +113,10 @@ def loaded(context: dg.AssetExecutionContext, extracted: int) -> int:
 
 
 test_assets = [unpartitioned, start, left, right, joined, end, after]
-pipeline_status_sensor = build_pipeline_status_sensor(dg.AssetSelection.assets("end").upstream())
 test_defs = dg.Definitions(assets=[*test_assets, extracted, loaded], sensors=[pipeline_status_sensor])
 test_asset_graph = test_defs.resolve_asset_graph()
+# Prevent unwanted text from the Dagster console logger appearing in the test output
+QUIET_RUN_CONFIG = {"loggers": {"console": {"config": {"log_level": "CRITICAL"}}}}
 
 
 class MonitoredPipelineTestCase(SimpleTestCase):
@@ -189,24 +179,6 @@ class MonitoredPipelineTestCase(SimpleTestCase):
         self.assertIn(dg.AssetKey("consolidated_fixture"), pipeline.asset_keys)
         self.assertNotIn(dg.AssetKey("bss_metadata"), pipeline.asset_keys)
         self.assertEqual(pipeline.get_group("Mali~ML02~2020-06-30"), "Mali")
-
-    def test_dagster_asset_partition_url(self):
-        """
-        Prefixed asset keys keep their separators, and partition keys are fully encoded.
-        """
-        self.assertEqual(
-            get_dagster_asset_partition_url("daily/loaded", "Mali/a b.xlsx"),
-            "/pipelines/assets/daily/loaded?view=partitions&partition=Mali%2Fa%20b.xlsx",
-        )
-
-    def test_dagster_partition_runs_url(self):
-        """
-        The runs url filters the Dagster runs list by the partition tag.
-        """
-        self.assertEqual(
-            get_dagster_partition_runs_url("Mali~ML01~2020-01-01"),
-            "/pipelines/runs?q%5B%5D=tag%3Adagster%2Fpartition%3DMali~ML01~2020-01-01",
-        )
 
 
 class RootFailuresTestCase(SimpleTestCase):
@@ -272,44 +244,25 @@ class RootFailuresTestCase(SimpleTestCase):
             PartitionStatus.IN_PROGRESS,
         )
 
-    def test_get_assets_to_launch(self):
+    def test_get_error_message(self):
         """
-        A launch materializes the assets that aren't materialized, and everything downstream of them.
-        """
-        materialized = {asset_key: AssetStatus.MATERIALIZED for asset_key in self.dependencies}
-        self.assertEqual(get_assets_to_launch(materialized, self.dependencies), [])
-        self.assertEqual(
-            get_assets_to_launch(
-                {**materialized, "left": AssetStatus.FAILED, "joined": AssetStatus.FAILED, "end": AssetStatus.FAILED},
-                self.dependencies,
-            ),
-            ["left", "joined", "end"],
-        )
-        self.assertEqual(
-            get_assets_to_launch({**materialized, "start": AssetStatus.MISSING}, self.dependencies),
-            list(self.dependencies),
-        )
-
-    def test_get_failure_info(self):
-        """
-        The failure is the innermost cause of the error, without the module path of the exception class.
+        The error is the innermost cause, without the module path of the exception class.
         """
         error = SerializableErrorInfo(
             message='dagster._core.errors.DagsterExecutionStepExecutionError: Error occurred while executing op "a"\n',
-            stack=["outer\n"],
+            stack=[],
             cls_name="DagsterExecutionStepExecutionError",
             cause=SerializableErrorInfo(
-                message="pandas.errors.ParserError: Bad header\n", stack=["inner\n"], cls_name="ParserError"
+                message="pandas.errors.ParserError: Bad header\n", stack=[], cls_name="ParserError"
             ),
         )
-        failure = get_failure_info(error)
-        self.assertEqual(failure.message, "ParserError: Bad header")
-        self.assertEqual(failure.stack, "inner\n")
+        self.assertEqual(get_error_message(error), "ParserError: Bad header")
 
 
-class AssetStatusDataFrameTestCase(SimpleTestCase):
+@override_settings(CACHES=LOCMEM_CACHES)
+class PipelineSnapshotTestCase(SimpleTestCase):
     """
-    Tests for reading asset status from a Dagster instance.
+    Tests for building, caching and refreshing the pipeline snapshots, using an ephemeral Dagster instance.
     """
 
     partition_keys = ["Mali~ML01~2020-01-01~ok", "Mali~ML02~2020-01-01~left", "Niger~NE01~2020-01-01~none"]
@@ -317,152 +270,26 @@ class AssetStatusDataFrameTestCase(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         """
-        Materialize the test assets into an ephemeral Dagster instance.
+        Materialize the test assets into an ephemeral Dagster instance, so that one partition is complete, one has
+        failed, and one has not started.
         """
         super().setUpClass()
         cls.instance = dg.DagsterInstance.ephemeral()
         cls.instance.add_dynamic_partitions(partitions_def.name, cls.partition_keys)
-        # Prevent unwanted text from the Dagster console logger appearing in the test output.
-        run_config = {"loggers": {"console": {"config": {"log_level": "CRITICAL"}}}}
+        cls.before_runs = datetime.datetime.now(datetime.timezone.utc)
         for partition_key in cls.partition_keys[:2]:
             dg.materialize(
                 test_assets,
                 partition_key=partition_key,
                 instance=cls.instance,
-                # Suppress logging to avoid unwanted text from the failed runs appearing in the test output.
-                run_config=run_config,
+                run_config=QUIET_RUN_CONFIG,
                 raise_on_error=False,
             )
-        dg.materialize([extracted, loaded], partition_key="2024-01-02", instance=cls.instance, run_config=run_config)
-        cls.pipeline = get_monitored_pipeline(test_asset_graph, dg.AssetKey("end"))
-        cls.status_df = get_asset_status_dataframe(cls.instance, cls.pipeline)
-
-    @classmethod
-    def tearDownClass(cls):
-        """
-        Dispose of the ephemeral Dagster instance.
-        """
-        cls.instance.dispose()
-        super().tearDownClass()
-
-    def test_get_asset_status_dataframe(self):
-        """
-        The DataFrame contains the status of each pipeline asset for every partition.
-        """
-        self.assertEqual(len(self.status_df), len(self.partition_keys) * len(self.pipeline.asset_keys))
-        statuses = self.status_df.set_index(["partition_key", "asset_key"])["status"]
-        self.assertEqual(statuses[("Mali~ML01~2020-01-01~ok", "end")], AssetStatus.MATERIALIZED)
-        self.assertEqual(statuses[("Mali~ML02~2020-01-01~left", "right")], AssetStatus.MATERIALIZED)
-        self.assertEqual(statuses[("Mali~ML02~2020-01-01~left", "left")], AssetStatus.FAILED)
-        self.assertEqual(statuses[("Niger~NE01~2020-01-01~none", "start")], AssetStatus.MISSING)
-        self.assertEqual(
-            set(self.status_df[self.status_df["partition_key"].str.startswith("Niger")]["group"]), {"Niger"}
-        )
-
-    def test_get_asset_status_dataframe_for_time_window_partitions(self):
-        """
-        Pipelines with time window partitions include every partition in the window.
-        """
-        pipeline = get_monitored_pipeline(test_asset_graph, dg.AssetKey(["daily", "loaded"]))
-        status_df = get_asset_status_dataframe(self.instance, pipeline)
-        summary_df = get_partition_summary_dataframe(status_df, pipeline).set_index("partition_key")
-        self.assertEqual(list(summary_df.index), ["2024-01-01", "2024-01-02", "2024-01-03"])
-        self.assertEqual(summary_df.loc["2024-01-02", "status"], PartitionStatus.COMPLETE)
-        self.assertEqual(summary_df.loc["2024-01-01", "status"], PartitionStatus.NOT_STARTED)
-
-    def test_get_asset_status_dataframe_for_selected_partitions(self):
-        """
-        The DataFrame can be restricted to selected partitions.
-        """
-        status_df = get_asset_status_dataframe(
-            self.instance, self.pipeline, partition_keys=["Mali~ML01~2020-01-01~ok"]
-        )
-        self.assertEqual(set(status_df["partition_key"]), {"Mali~ML01~2020-01-01~ok"})
-
-    def test_get_partition_summary_dataframe(self):
-        """
-        The summary identifies the overall status and root failures for each partition.
-        """
-        summary_df = get_partition_summary_dataframe(self.status_df, self.pipeline).set_index("partition_key")
-        self.assertEqual(summary_df.loc["Mali~ML01~2020-01-01~ok", "status"], PartitionStatus.COMPLETE)
-        self.assertEqual(
-            summary_df.loc["Mali~ML01~2020-01-01~ok", "materialized_count"], len(self.pipeline.asset_keys)
-        )
-        self.assertEqual(summary_df.loc["Mali~ML02~2020-01-01~left", "status"], PartitionStatus.FAILED)
-        self.assertEqual(summary_df.loc["Mali~ML02~2020-01-01~left", "root_failures"], ["left"])
-        self.assertEqual(summary_df.loc["Niger~NE01~2020-01-01~none", "status"], PartitionStatus.NOT_STARTED)
-
-    def test_get_asset_partition_details(self):
-        """
-        The details include the latest materialization, the run that most recently attempted each asset, and the
-        error for failed assets.
-        """
-        details = get_asset_partition_details(self.instance, self.pipeline.dependencies, "Mali~ML02~2020-01-01~left")
-        self.assertIsNotNone(details["right"]["last_materialized"])
-        self.assertEqual(details["right"]["last_materialized_run_id"], details["right"]["latest_run_id"])
-        self.assertIsNone(details["right"]["failure"])
-        self.assertIsNone(details["left"]["last_materialized"])
-        self.assertEqual(details["left"]["latest_run"].status, "FAILURE")
-        self.assertEqual(details["left"]["failure"].message, "ValueError: Left failed")
-        self.assertIn("raise ValueError", details["left"]["failure"].stack)
-
-    def test_get_partition_runs(self):
-        """
-        The runs for a partition are found from the partition tag.
-        """
-        runs = get_partition_runs(self.instance, "Mali~ML02~2020-01-01~left")
-        self.assertEqual([run.status for run in runs], ["FAILURE"])
-        self.assertEqual(runs[0].partition_key, "Mali~ML02~2020-01-01~left")
-        self.assertEqual(runs[0].url, f"/pipelines/runs/{runs[0].run_id}")
-        self.assertEqual(get_partition_runs(self.instance, "Niger~NE01~2020-01-01~none"), [])
-
-    def test_build_snapshot(self):
-        """
-        The snapshot contains plain data, with the error and run for each failed partition, and the latest runs.
-        """
-        snapshot = build_snapshot(self.instance, self.pipeline)
-        self.assertEqual(snapshot.slug, "end")
-        self.assertEqual(snapshot.asset_keys, ["start", "left", "right", "joined", "end"])
-        self.assertEqual(
-            snapshot.status_counts,
-            {"Complete": 1, "Failed": 1, "In Progress": 0, "Incomplete": 0, "Not Started": 1},
-        )
-        summary_df = snapshot.summary_df.set_index("partition_key")
-        self.assertEqual(summary_df.loc["Mali~ML02~2020-01-01~left", "error"], "ValueError: Left failed")
-        self.assertIsNotNone(summary_df.loc["Mali~ML02~2020-01-01~left", "run_id"])
-        self.assertIsNone(summary_df.loc["Mali~ML01~2020-01-01~ok", "error"])
-        self.assertEqual(snapshot.latest_run.partition_key, "Mali~ML02~2020-01-01~left")
-        self.assertEqual(snapshot.last_materialization.partition_key, "Mali~ML01~2020-01-01~ok")
-        self.assertEqual(snapshot.get_partition_statuses("Mali~ML02~2020-01-01~left")["left"], AssetStatus.FAILED)
-        self.assertEqual(snapshot.get_partition_statuses("Mali~XX99~2020-01-01"), {})
-        overview = snapshot.overview
-        self.assertEqual(overview.failed_count, 1)
-        self.assertAlmostEqual(overview.percent_complete, 100 / 3)
-        self.assertEqual([segment["status"] for segment in overview.status_bar], ["Complete", "Failed", "Not Started"])
-
-
-@override_settings(CACHES=LOCMEM_CACHES)
-class PipelineSnapshotCacheTestCase(SimpleTestCase):
-    """
-    Tests for caching the pipeline snapshots and deciding when to refresh them.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        """
-        Materialize the test pipeline into an ephemeral Dagster instance, recording when the run started.
-        """
-        super().setUpClass()
-        cls.instance = dg.DagsterInstance.ephemeral()
-        cls.instance.add_dynamic_partitions(partitions_def.name, ["Mali~ML01~2020-01-01~ok"])
-        cls.before_run = datetime.datetime.now(datetime.timezone.utc)
         dg.materialize(
-            test_assets,
-            partition_key="Mali~ML01~2020-01-01~ok",
-            instance=cls.instance,
-            run_config={"loggers": {"console": {"config": {"log_level": "CRITICAL"}}}},
+            [extracted, loaded], partition_key="2024-01-02", instance=cls.instance, run_config=QUIET_RUN_CONFIG
         )
         cls.pipelines = get_monitored_pipelines(test_asset_graph)
+        cls.pipeline = get_monitored_pipeline(test_asset_graph, dg.AssetKey("end"))
 
     @classmethod
     def tearDownClass(cls):
@@ -478,15 +305,64 @@ class PipelineSnapshotCacheTestCase(SimpleTestCase):
         """
         cache.clear()
 
+    def test_build_snapshot(self):
+        """
+        The snapshot is plain JSON data with the status of every asset for every partition, and the error and run
+        for failed partitions.
+        """
+        snapshot = build_snapshot(self.instance, self.pipeline)
+        self.assertEqual(snapshot["slug"], "end")
+        self.assertEqual(snapshot["assets"], ["start", "left", "right", "joined", "end"])
+        partitions = {partition["key"]: partition for partition in snapshot["partitions"]}
+        self.assertEqual(list(partitions), self.partition_keys)
+        self.assertEqual(partitions["Mali~ML01~2020-01-01~ok"]["status"], "Complete")
+        self.assertEqual(partitions["Mali~ML01~2020-01-01~ok"]["asset_statuses"], ["Materialized"] * 5)
+        failed = partitions["Mali~ML02~2020-01-01~left"]
+        self.assertEqual(failed["status"], "Failed")
+        self.assertEqual(failed["group"], "Mali")
+        self.assertEqual(failed["asset_statuses"][:3], ["Materialized", "Failed", "Materialized"])
+        self.assertEqual(failed["root_failures"], ["left"])
+        self.assertEqual(failed["error"], "ValueError: Left failed")
+        self.assertIsNotNone(failed["run_id"])
+        self.assertEqual(partitions["Niger~NE01~2020-01-01~none"]["status"], "Not Started")
+        self.assertEqual(snapshot["latest_run"]["partition_key"], "Mali~ML02~2020-01-01~left")
+        self.assertEqual(snapshot["latest_run"]["status"], "FAILURE")
+        self.assertEqual(snapshot["last_materialization"]["partition_key"], "Mali~ML01~2020-01-01~ok")
+
+    def test_build_snapshot_for_time_window_partitions(self):
+        """
+        Pipelines with time window partitions include every partition in the window.
+        """
+        snapshot = build_snapshot(
+            self.instance, get_monitored_pipeline(test_asset_graph, dg.AssetKey(["daily", "loaded"]))
+        )
+        statuses = {partition["key"]: partition["status"] for partition in snapshot["partitions"]}
+        self.assertEqual(
+            statuses, {"2024-01-01": "Not Started", "2024-01-02": "Complete", "2024-01-03": "Not Started"}
+        )
+
     def test_refresh_snapshots(self):
         """
-        Refreshing caches a snapshot for each pipeline, and an index with an overview of each one.
+        Refreshing caches a JSON snapshot for each pipeline, and an index with an overview of each one.
         """
         index = refresh_snapshots(self.instance, self.pipelines)
-        self.assertEqual([overview.slug for overview in index.pipelines], ["daily__loaded", "end"])
-        self.assertEqual(get_index(), index)
-        self.assertEqual(get_snapshot("end").status_counts["Complete"], 1)
-        self.assertEqual(index.errors, {})
+        self.assertEqual([overview["slug"] for overview in index["pipelines"]], ["daily__loaded", "end"])
+        self.assertIsInstance(cache.get(INDEX_KEY), str)
+        self.assertEqual(get_index()["pipelines"], index["pipelines"])
+        overview = index["pipelines"][1]
+        self.assertEqual(overview["status_counts"]["Failed"], 1)
+        self.assertEqual(overview["partition_count"], 3)
+        self.assertEqual(get_snapshot("end")["slug"], "end")
+        self.assertEqual(index["errors"], {})
+
+    def test_documents_in_another_format_are_ignored(self):
+        """
+        Cached values that aren't snapshots in the current format, e.g. from an earlier version, are treated as missing.
+        """
+        cache.set(INDEX_KEY, {"pipelines": []})
+        self.assertIsNone(get_index())
+        cache.set(INDEX_KEY, '{"version": 0, "pipelines": []}')
+        self.assertIsNone(get_index())
 
     def test_failed_refresh_keeps_previous_snapshot(self):
         """
@@ -495,19 +371,19 @@ class PipelineSnapshotCacheTestCase(SimpleTestCase):
         refresh_snapshots(self.instance, self.pipelines)
         previous = get_snapshot("end")
         with (
-            mock.patch("viz.snapshots.build_snapshot", side_effect=RuntimeError("Dagster is down")),
-            self.assertLogs("viz.snapshots", level="ERROR"),
+            mock.patch("pipelines.status.build_snapshot", side_effect=RuntimeError("Dagster is down")),
+            self.assertLogs("pipelines.status", level="ERROR"),
         ):
             index = refresh_snapshots(self.instance, self.pipelines, ["end"])
-        self.assertEqual(index.errors, {"end": "RuntimeError: Dagster is down"})
-        self.assertEqual(get_snapshot("end").updated, previous.updated)
-        self.assertEqual([overview.slug for overview in index.pipelines], ["daily__loaded", "end"])
+        self.assertEqual(index["errors"], {"end": "RuntimeError: Dagster is down"})
+        self.assertEqual(get_snapshot("end")["updated"], previous["updated"])
+        self.assertEqual([overview["slug"] for overview in index["pipelines"]], ["daily__loaded", "end"])
         # A successful refresh clears the error
-        self.assertEqual(refresh_snapshots(self.instance, self.pipelines, ["end"]).errors, {})
+        self.assertEqual(refresh_snapshots(self.instance, self.pipelines, ["end"])["errors"], {})
 
     def test_get_pipelines_to_refresh(self):
         """
-        Snapshots are refreshed when missing, expired, requested, or when a run that affects them has changed.
+        Snapshots are refreshed when missing, expired, or when a run that affects them has changed.
         """
         now = datetime.datetime.now(datetime.timezone.utc)
         self.assertEqual(
@@ -518,10 +394,14 @@ class PipelineSnapshotCacheTestCase(SimpleTestCase):
         now = datetime.datetime.now(datetime.timezone.utc)
         later = now + RUN_UPDATE_OVERLAP
         self.assertEqual(get_pipelines_to_refresh(self.instance, self.pipelines, later, later), {})
-        # The run has no asset selection, because it materialized every asset passed to `materialize`
+        # The runs from `materialize` have no asset selection, so they could affect every pipeline
         self.assertEqual(
-            get_pipelines_to_refresh(self.instance, self.pipelines, self.before_run, now),
-            {"daily__loaded": "1 run(s) updated", "end": "1 run(s) updated"},
+            set(get_pipelines_to_refresh(self.instance, self.pipelines, self.before_runs, now)),
+            {"daily__loaded", "end"},
+        )
+        self.assertEqual(
+            get_pipelines_to_refresh(self.instance, self.pipelines, later, now + MAX_SNAPSHOT_AGE * 2),
+            {"daily__loaded": "snapshot expired", "end": "snapshot expired"},
         )
         # A run with an asset selection only affects the pipelines that contain one of the selected assets.
         # It is created in a separate instance, because run update times may only be stored to the second.
@@ -533,72 +413,22 @@ class PipelineSnapshotCacheTestCase(SimpleTestCase):
             self.assertEqual(
                 get_pipelines_to_refresh(instance, self.pipelines, now, now), {"daily__loaded": "1 run(s) updated"}
             )
-        self.assertEqual(
-            get_pipelines_to_refresh(self.instance, self.pipelines, later, now + MAX_SNAPSHOT_AGE * 2),
-            {"daily__loaded": "snapshot expired", "end": "snapshot expired"},
-        )
-        request_refresh()
-        self.assertEqual(
-            set(get_pipelines_to_refresh(self.instance, self.pipelines, later, later).values()), {"refresh requested"}
-        )
-
-    def test_clear_refresh_request(self):
-        """
-        A refresh request is only cleared by a refresh that started after it was made.
-        """
-        before = datetime.datetime.now(datetime.timezone.utc)
-        request_refresh()
-        clear_refresh_request(before)
-        self.assertIsNotNone(get_refresh_requested())
-        clear_refresh_request(datetime.datetime.now(datetime.timezone.utc))
-        self.assertIsNone(get_refresh_requested())
 
     def test_pipeline_status_sensor(self):
         """
         The sensor builds the missing snapshots, then skips until something changes. It never requests runs.
         """
-        context = dg.build_sensor_context(instance=self.instance, repository_def=test_defs.get_repository_def())
+        repository_def = test_defs.get_repository_def()
+        context = dg.build_sensor_context(instance=self.instance, repository_def=repository_def)
         result = pipeline_status_sensor(context)
         self.assertIsInstance(result, dg.SkipReason)
         self.assertIn("Refreshed daily__loaded (no snapshot), end (no snapshot)", result.skip_message)
         self.assertIsNotNone(get_snapshot("end"))
         self.assertIsNotNone(datetime.datetime.fromisoformat(context.cursor))
 
-        # Evaluate as if the previous evaluation was after every run, so that only a refresh request triggers one
+        # Evaluate as if the previous evaluation was after every run
         cursor = (datetime.datetime.now(datetime.timezone.utc) + RUN_UPDATE_OVERLAP).isoformat()
-        repository_def = test_defs.get_repository_def()
         result = pipeline_status_sensor(
             dg.build_sensor_context(instance=self.instance, repository_def=repository_def, cursor=cursor)
         )
         self.assertEqual(result.skip_message, "Pipeline status snapshots are up to date")
-
-        request_refresh()
-        result = pipeline_status_sensor(
-            dg.build_sensor_context(instance=self.instance, repository_def=repository_def, cursor=cursor)
-        )
-        self.assertIn("end (refresh requested)", result.skip_message)
-
-        # A launch request for a partition that isn't complete becomes a run request, and is then removed
-        self.instance.add_dynamic_partitions(partitions_def.name, ["Niger~NE01~2020-01-01~none"])
-        self.addCleanup(self.instance.delete_dynamic_partition, partitions_def.name, "Niger~NE01~2020-01-01~none")
-        request = request_launch("end", "Niger~NE01~2020-01-01~none", "tester")
-        request_launch("end", "Mali~ML01~2020-01-01~ok", "tester")
-        # The sensor context's log doesn't use a logger registered with `logging`, so it is mocked to keep the test quiet
-        with mock.patch.object(dg.SensorEvaluationContext, "log", new_callable=mock.PropertyMock) as log:
-            result = pipeline_status_sensor(
-                dg.build_sensor_context(instance=self.instance, repository_def=repository_def, cursor=cursor)
-            )
-        logged = [call.args[0] for call in log.return_value.info.call_args_list]
-        self.assertEqual(logged[0], "Launched 5 assets of Niger~NE01~2020-01-01~none from start for tester")
-        self.assertIn("Mali~ML01~2020-01-01~ok is complete", logged[1])
-        self.assertIsInstance(result, dg.SensorResult)
-        self.assertEqual(len(result.run_requests), 1)
-        run_request = result.run_requests[0]
-        self.assertEqual(run_request.partition_key, "Niger~NE01~2020-01-01~none")
-        self.assertEqual(
-            run_request.asset_selection, [dg.AssetKey(key) for key in ["start", "left", "right", "joined", "end"]]
-        )
-        self.assertEqual(run_request.tags, {"hea/requested_by": "tester"})
-        self.assertEqual(run_request.run_key, request.run_key)
-        self.assertEqual(get_launch_requests(), {})
-        self.assertIsNone(get_refresh_requested())

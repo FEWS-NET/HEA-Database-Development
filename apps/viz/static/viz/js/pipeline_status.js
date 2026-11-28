@@ -1,6 +1,6 @@
 /*
- * Pipeline status dashboard: draws the Plotly charts, confirms run launches, scrolls to the opened partition and
- * polls for newer snapshots. All state is in the url, so every interaction is a plain link or form submission.
+ * Pipeline status dashboard: draws the Plotly charts, scrolls to the opened partition and polls for newer snapshots.
+ * All state is in the url, so every interaction is a plain link or form submission.
  */
 (function () {
     "use strict";
@@ -37,15 +37,6 @@
         });
     }
 
-    // Ask for confirmation before launching a Dagster run
-    document.querySelectorAll(".pipeline-status__launch-form").forEach(function (form) {
-        form.addEventListener("submit", function (event) {
-            if (!window.confirm(form.dataset.confirm)) {
-                event.preventDefault();
-            }
-        });
-    });
-
     // Bring the opened partition into view, because it is below the failures table
     if (!window.location.hash && new URLSearchParams(window.location.search).has("partition")) {
         const partition = document.getElementById("partition");
@@ -54,10 +45,9 @@
         }
     }
 
-    // Poll for a newer snapshot. Reload automatically if the user asked for a refresh or there was no snapshot,
-    // otherwise offer a reload link so the page doesn't change while it is being read.
+    // Poll for a newer snapshot. Reload automatically if there was no snapshot yet, otherwise offer a reload link so
+    // the page doesn't change while it is being read.
     const reloadLink = document.getElementById("pipeline-status-reload");
-    const refreshState = document.getElementById("pipeline-status-refresh-state");
     reloadLink.addEventListener("click", function (event) {
         event.preventDefault();
         window.location.reload();
@@ -77,9 +67,6 @@
                     return;
                 }
                 reloadLink.hidden = !isNewer;
-                if (refreshState && !state.refresh_requested) {
-                    refreshState.textContent = "";
-                }
             })
             .catch(function () {
                 // Ignore network errors, and try again on the next poll

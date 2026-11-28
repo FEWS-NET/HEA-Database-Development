@@ -1,7 +1,0 @@
-{% load i18n %}{% if partition in pending_launches %}<span class="pipeline-status__requested" title="{% translate 'The pipeline_status_sensor launches the run within a minute' %}">{% translate 'Run requested' %}</span>{% else %}<form method="post" action="{{ launch_url }}" class="pipeline-status__launch-form" data-confirm="{% blocktranslate %}Request a Dagster run for {{ partition }}?{% endblocktranslate %}">
-    {% csrf_token %}
-    <input type="hidden" name="pipeline" value="{{ snapshot.slug }}">
-    <input type="hidden" name="partition" value="{{ partition }}">
-    <input type="hidden" name="next" value="{{ current_url }}">
-    <input type="submit" value="{{ label }}">
-</form>{% endif %}

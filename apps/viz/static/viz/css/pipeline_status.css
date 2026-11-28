@@ -117,11 +117,6 @@
     color: var(--body-fg);
 }
 
-.pipeline-status__banner form {
-    margin: 0;
-}
-
-.pipeline-status__refresh-state,
 .pipeline-status__reload {
     margin-left: 8px;
     font-weight: 600;
@@ -197,15 +192,6 @@ a.pipeline-status__metric:focus {
     word-break: break-word;
 }
 
-.pipeline-status__launch-form {
-    display: inline;
-    margin: 0;
-}
-
-.pipeline-status__launch {
-    margin: 12px 0;
-}
-
 .pipeline-status__partition {
     padding: 0 16px 16px;
     border: 1px solid var(--hairline-color);
@@ -220,8 +206,7 @@ a.pipeline-status__metric:focus {
     background-color: var(--darkened-bg);
 }
 
-.pipeline-status__failure pre,
-.pipeline-status__partition details pre {
+.pipeline-status__failure pre {
     max-height: 400px;
     overflow: auto;
     white-space: pre-wrap;
@@ -273,9 +258,4 @@ a.pipeline-status__metric:focus {
 
 .pipeline-status__badge--not-started {
     background-color: #c2c7d0;
-}
-
-.pipeline-status__requested {
-    color: var(--body-quiet-color);
-    font-style: italic;
 }

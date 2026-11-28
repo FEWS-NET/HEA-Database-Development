@@ -20,9 +20,9 @@
 <div class="pipeline-status" id="pipeline-status"
      data-snapshot-url="{{ snapshot_url }}"
      data-updated="{% if index.updated %}{{ index.updated.isoformat }}{% endif %}"
-     data-auto-reload="{% if refresh_requested or has_pending_launches or not index %}true{% endif %}">
+     data-auto-reload="{% if not index %}true{% endif %}">
 
-    {# Snapshot freshness and refresh #}
+    {# Snapshot freshness #}
     <div class="pipeline-status__banner{% if is_stale %} pipeline-status__banner--warning{% endif %}">
         <div>
             {% if index %}
@@ -33,16 +33,8 @@
             {% else %}
             {% blocktranslate %}There is no snapshot yet. The pipeline_status_sensor builds one within a minute, and this page reloads when it is ready.{% endblocktranslate %}
             {% endif %}
-            <span class="pipeline-status__refresh-state" id="pipeline-status-refresh-state">
-                {% if refresh_requested %}{% translate 'Refresh requested, waiting for the sensor…' %}{% endif %}
-            </span>
             <a href="#" class="pipeline-status__reload" id="pipeline-status-reload" hidden>{% translate 'Newer data is available: reload' %}</a>
         </div>
-        <form method="post" action="{{ refresh_url }}">
-            {% csrf_token %}
-            <input type="hidden" name="next" value="{{ current_url }}">
-            <input type="submit" value="{% translate 'Refresh now' %}"{% if refresh_requested %} disabled{% endif %}>
-        </form>
     </div>
     {% for slug, error in index.errors.items %}
     <p class="errornote">{% blocktranslate %}The last refresh of {{ slug }} failed, so it shows an older snapshot: {{ error }}{% endblocktranslate %}</p>
@@ -89,11 +81,11 @@
     <section class="pipeline-status__section" aria-labelledby="pipeline-heading">
         <h2 id="pipeline-heading">{{ snapshot.label }}</h2>
         <p class="pipeline-status__meta">
-            {% translate 'Latest run' %}: {% include "viz/includes/pipeline_status_run.html" with run=snapshot.latest_run %}
+            {% translate 'Latest run' %}: {% include "viz/includes/pipeline_status_run.html" with run=latest_run %}
             &middot; {% translate 'Last materialized' %}:
-            {% if snapshot.last_materialization %}
-            <a href="{{ snapshot.last_materialization.run_url }}">{{ snapshot.last_materialization.timestamp|date:"Y-m-d H:i T" }}</a>
-            ({{ snapshot.last_materialization.partition_key }})
+            {% if last_materialization %}
+            <a href="{{ last_materialization.run_url }}">{{ last_materialization.timestamp|date:"Y-m-d H:i T" }}</a>
+            ({{ last_materialization.partition_key }})
             {% else %}&mdash;{% endif %}
             &middot; {% translate 'Open in Dagster' %}:
             <a href="{{ terminal_asset_url }}">{% translate 'partitions' %}</a>,
@@ -156,7 +148,6 @@
                         <th>{% translate 'Failed at' %}</th>
                         <th>{% translate 'Error' %}</th>
                         <th>{% translate 'Run' %}</th>
-                        <th>{% translate 'Re-run' %}</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -171,7 +162,6 @@
                         </td>
                         <td class="pipeline-status__error" title="{{ failure.error|default:'' }}">{{ failure.error|default:"—"|truncatechars:160 }}</td>
                         <td>{% if failure.run_url %}<a href="{{ failure.run_url }}">{% translate 'View run' %}</a>{% else %}&mdash;{% endif %}</td>
-                        <td>{% include "viz/includes/pipeline_status_launch.html" with partition=failure.partition_key label=_("Re-run") %}</td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -194,25 +184,12 @@
                 &middot; <a href="{{ partition_runs_url }}">{% translate 'All runs for this partition in Dagster' %}</a>
                 {% if bss_viewer_url %}&middot; <a href="{{ bss_viewer_url }}">{% translate 'View the BSS' %}</a>{% endif %}
             </p>
-            {% if can_launch %}
-            <div class="pipeline-status__launch">
-                {% blocktranslate count counter=launch_assets|length with first=launch_assets.0 %}Materialize {{ counter }} asset from {{ first }}{% plural %}Materialize {{ counter }} assets from {{ first }} onwards{% endblocktranslate %}:
-                {% include "viz/includes/pipeline_status_launch.html" with partition=partition_key label=_("Launch run") %}
-            </div>
-            {% endif %}
-
             {% for asset in root_failures %}
             <div class="pipeline-status__failure">
                 <strong>{% translate 'Failed at' %} <a href="{{ asset.url }}">{{ asset.asset_key }}</a></strong>
-                {% if asset.latest_run %}&middot; <a href="{{ asset.latest_run.url }}">{% translate 'View run' %}</a>{% endif %}
-                {% if asset.failure %}
-                <pre class="pipeline-status__error-message">{{ asset.failure.message }}</pre>
-                {% if asset.failure.stack %}
-                <details>
-                    <summary>{% translate 'Stack trace' %}</summary>
-                    <pre>{{ asset.failure.stack }}</pre>
-                </details>
-                {% endif %}
+                {% if forloop.first %}
+                {% if partition_run_url %}&middot; <a href="{{ partition_run_url }}">{% translate 'View run' %}</a>{% endif %}
+                {% if partition_error %}<pre class="pipeline-status__error-message">{{ partition_error }}</pre>{% endif %}
                 {% endif %}
             </div>
             {% endfor %}
@@ -231,8 +208,6 @@
                         <tr>
                             <th>{% translate 'Asset' %}</th>
                             <th>{% translate 'Status' %}</th>
-                            <th>{% translate 'Last materialized' %}</th>
-                            <th>{% translate 'Latest run' %}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -242,47 +217,11 @@
                                 <a href="{{ asset.url }}">{{ asset.asset_key }}</a>
                             </td>
                             <td><span class="pipeline-status__badge pipeline-status__badge--{{ asset.status|slugify }}">{{ asset.status }}</span></td>
-                            <td>
-                                {% if asset.last_materialized_run_url %}
-                                <a href="{{ asset.last_materialized_run_url }}">{{ asset.last_materialized|date:"Y-m-d H:i:s T" }}</a>
-                                {% else %}&mdash;{% endif %}
-                            </td>
-                            <td>{% include "viz/includes/pipeline_status_run.html" with run=asset.latest_run %}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
                 </table>
             </div>
-
-            <h4>{% translate 'Recent runs for this partition' %}</h4>
-            {% if partition_runs %}
-            <div class="pipeline-status__table-wrapper">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>{% translate 'Run' %}</th>
-                            <th>{% translate 'Job' %}</th>
-                            <th>{% translate 'Status' %}</th>
-                            <th>{% translate 'Started' %}</th>
-                            <th>{% translate 'Ended' %}</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {% for run in partition_runs %}
-                        <tr>
-                            <td><a href="{{ run.url }}"><code>{{ run.run_id|truncatechars:9 }}</code></a></td>
-                            <td>{{ run.job_name }}</td>
-                            <td><span class="pipeline-status__run pipeline-status__run--{{ run.status|lower }}">{{ run.status|title }}</span></td>
-                            <td>{{ run.start_time|date:"Y-m-d H:i:s T"|default:"—" }}</td>
-                            <td>{{ run.end_time|date:"Y-m-d H:i:s T"|default:"—" }}</td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
-            </div>
-            {% else %}
-            <p>{% translate 'There are no runs for this partition.' %}</p>
-            {% endif %}
         </section>
         {% endif %}
 

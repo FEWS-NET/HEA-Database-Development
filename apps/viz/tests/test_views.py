@@ -6,7 +6,6 @@ from urllib.parse import urlencode
 
 import dagster as dg
 import openpyxl
-from django.contrib.messages import get_messages
 from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -14,14 +13,91 @@ from openpyxl.styles import Font
 
 from baseline.tests.factories import LivelihoodZoneBaselineFactory
 from common.tests.factories import UserFactory
-from pipelines import defs
 from pipelines.partitions import bss_instances_partitions_def
-from viz.snapshots import get_launch_requests, get_refresh_requested, refresh_snapshots
-from viz.status import get_monitored_pipelines, get_upstream_asset_keys
+from viz.snapshots import write_index, write_snapshot
 
 LOCMEM_CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
-ASSET_GRAPH = defs.resolve_asset_graph()
-PIPELINE_ASSET_KEYS = get_upstream_asset_keys(ASSET_GRAPH, dg.AssetKey("imported_baseline"))
+
+PIPELINE = "imported_baseline"
+COMPLETE_PARTITION = "Mali~ML01~2020-01-01"
+FAILED_PARTITION = "Mali~ML02~2020-01-01"
+NOT_STARTED_PARTITION = "Niger~NE01~2021-01-01"
+RUN = {
+    "run_id": "0123456789abcdef",
+    "status": "FAILURE",
+    "job_name": "__ASSET_JOB",
+    "partition_key": FAILED_PARTITION,
+    "start_time": "2026-11-26T08:00:00+00:00",
+    "end_time": "2026-11-26T08:05:00+00:00",
+}
+
+# A snapshot in the format written by the pipeline_status_sensor, see viz.snapshots
+SNAPSHOT = {
+    "slug": PIPELINE,
+    "label": "BSS import",
+    "terminal_asset": "imported_baseline",
+    "group_label": "Country",
+    "updated": "2026-11-26T09:00:00+00:00",
+    "assets": ["corrected_files", "livelihood_activity_instances", "imported_baseline"],
+    "dependencies": {
+        "corrected_files": [],
+        "livelihood_activity_instances": ["corrected_files"],
+        "imported_baseline": ["livelihood_activity_instances"],
+    },
+    "latest_run": RUN,
+    "last_materialization": {
+        "timestamp": "2026-11-25T08:00:00+00:00",
+        "run_id": "fedcba9876543210",
+        "partition_key": COMPLETE_PARTITION,
+    },
+    "partitions": [
+        {
+            "key": COMPLETE_PARTITION,
+            "group": "Mali",
+            "status": "Complete",
+            "asset_statuses": ["Materialized", "Materialized", "Materialized"],
+            "root_failures": [],
+            "error": None,
+            "run_id": None,
+        },
+        {
+            "key": FAILED_PARTITION,
+            "group": "Mali",
+            "status": "Failed",
+            "asset_statuses": ["Materialized", "Failed", "Failed"],
+            "root_failures": ["livelihood_activity_instances"],
+            "error": "ValueError: WealthGroupCategoryLookup found multiple matches",
+            "run_id": RUN["run_id"],
+        },
+        {
+            "key": NOT_STARTED_PARTITION,
+            "group": "Niger",
+            "status": "Not Started",
+            "asset_statuses": ["Missing", "Missing", "Missing"],
+            "root_failures": [],
+            "error": None,
+            "run_id": None,
+        },
+    ],
+}
+
+INDEX = {
+    "updated": SNAPSHOT["updated"],
+    "pipelines": [
+        {
+            "slug": PIPELINE,
+            "label": "BSS import",
+            "terminal_asset": "imported_baseline",
+            "asset_count": 3,
+            "partition_count": 3,
+            "status_counts": {"Complete": 1, "Failed": 1, "In Progress": 0, "Incomplete": 0, "Not Started": 1},
+            "latest_run": RUN,
+            "last_materialization": SNAPSHOT["last_materialization"],
+            "updated": SNAPSHOT["updated"],
+        }
+    ],
+    "errors": {},
+}
 
 
 def get_workbook_content(value: int) -> bytes:
@@ -46,13 +122,8 @@ def get_workbook_content(value: int) -> bytes:
 @override_settings(CACHES=LOCMEM_CACHES)
 class PipelineStatusViewTestCase(TestCase):
     """
-    Tests for the pipeline status views for the BSS import pipeline, using a temporary Dagster instance.
+    Tests for the pipeline status views, using a snapshot in the cache like the one the sensor writes.
     """
-
-    pipeline = "imported_baseline"
-    complete_partition = "Mali~ML01~2020-01-01"
-    started_partition = "Niger~NE01~2021-01-01"
-    asset_keys = PIPELINE_ASSET_KEYS
 
     @classmethod
     def setUpTestData(cls):
@@ -64,25 +135,11 @@ class PipelineStatusViewTestCase(TestCase):
 
     def setUp(self):
         """
-        Create a temporary Dagster instance with one complete partition and one partially materialized partition,
-        and cache the snapshots as the `pipeline_status_sensor` would.
+        Cache the snapshot and the index, as the pipeline_status_sensor would.
         """
         cache.clear()
-        instance_context = dg.instance_for_test()
-        self.instance = instance_context.__enter__()
-        self.addCleanup(instance_context.__exit__, None, None, None)
-
-        self.instance.add_dynamic_partitions(
-            bss_instances_partitions_def.name, [self.complete_partition, self.started_partition]
-        )
-        for asset_key in self.asset_keys:
-            self.instance.report_runless_asset_event(
-                dg.AssetMaterialization(asset_key=asset_key, partition=self.complete_partition)
-            )
-        self.instance.report_runless_asset_event(
-            dg.AssetMaterialization(asset_key=self.asset_keys[0], partition=self.started_partition)
-        )
-        refresh_snapshots(self.instance, get_monitored_pipelines(ASSET_GRAPH))
+        write_snapshot(SNAPSHOT)
+        write_index(INDEX)
 
     def get(self, **params):
         """
@@ -101,25 +158,20 @@ class PipelineStatusViewTestCase(TestCase):
 
     def test_pipeline_status_requires_permission(self):
         """
-        Users without permission to access the Dagster UI cannot see the pipeline status, refresh it or launch runs.
+        Users without permission to access the Dagster UI cannot see the pipeline status.
         """
         self.client.force_login(self.user_without_permission)
-        for method, url in [
-            ("get", reverse("viz:pipeline_status")),
-            ("get", reverse("viz:pipeline_status_snapshot")),
-            ("post", reverse("viz:pipeline_status_refresh")),
-            ("post", reverse("viz:pipeline_status_launch")),
-        ]:
+        for url in [reverse("viz:pipeline_status"), reverse("viz:pipeline_status_snapshot")]:
             with self.subTest(url=url), self.assertLogs("django.request", level="WARNING"):
-                self.assertEqual(getattr(self.client, method)(url).status_code, 403)
-        self.assertIsNone(get_refresh_requested())
+                self.assertEqual(self.client.get(url).status_code, 403)
 
     def test_pipeline_status_without_snapshot(self):
         """
-        Before the sensor has built a snapshot, the page explains that one is on the way and reloads automatically.
+        Before the sensor has built a snapshot, the page explains that one is on the way and reloads automatically,
+        even when the url selects a pipeline and partition.
         """
         cache.clear()
-        response = self.get()
+        response = self.get(pipeline=PIPELINE, partition=FAILED_PARTITION)
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "There is no snapshot yet")
         self.assertContains(response, 'data-auto-reload="true"')
@@ -127,50 +179,66 @@ class PipelineStatusViewTestCase(TestCase):
 
     def test_pipeline_status(self):
         """
-        The only monitored pipeline is selected automatically, with its KPIs, heatmap and run information.
+        The only monitored pipeline is selected automatically, with its KPIs, failures, chart and heatmap.
         """
         response = self.get()
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["selected_pipeline"], self.pipeline)
+        self.assertEqual(response.context["selected_pipeline"], PIPELINE)
         overview = response.context["pipelines"][0]["overview"]
-        self.assertEqual(overview.label, "BSS import")
-        self.assertEqual(overview.partition_count, 2)
-        self.assertEqual(overview.percent_complete, 50)
+        self.assertEqual(overview["failed_count"], 1)
+        self.assertAlmostEqual(overview["percent_complete"], 100 / 3)
         kpis = {kpi["status"]: kpi["count"] for kpi in response.context["kpis"]}
-        self.assertEqual(kpis["Complete"], 1)
-        self.assertEqual(kpis["Incomplete"], 1)
-        self.assertEqual(response.context["failures"], [])
-        self.assertIsNone(response.context["root_failure_chart"])
+        self.assertEqual(kpis, {"Complete": 1, "Failed": 1, "In Progress": 0, "Incomplete": 0, "Not Started": 1})
+        failures = response.context["failures"]
+        self.assertEqual([failure["partition_key"] for failure in failures], [FAILED_PARTITION])
+        self.assertEqual(failures[0]["error"], "ValueError: WealthGroupCategoryLookup found multiple matches")
+        self.assertEqual(failures[0]["run_url"], "/pipelines/runs/0123456789abcdef")
         self.assertEqual(
-            response.context["heatmap"]["data"][0]["y"], [self.complete_partition, self.started_partition]
+            response.context["heatmap"]["data"][0]["y"], [COMPLETE_PARTITION, FAILED_PARTITION, NOT_STARTED_PARTITION]
         )
         self.assertEqual(response.context["groups"], ["Mali", "Niger"])
-        self.assertEqual(response.context["snapshot"].last_materialization.partition_key, self.complete_partition)
         self.assertContains(response, '<label for="id_group">Country</label>', html=True)
-        self.assertFalse(response.context["is_stale"])
+        self.assertNotContains(response, 'data-auto-reload="true"')
+
+    def test_root_failure_chart_links_select_failed_partitions(self):
+        """
+        The chart counts failed partitions, so its links select the Failed status, whatever status is selected.
+        """
+        response = self.get(pipeline=PIPELINE, status="Complete")
+        chart = response.context["root_failure_chart"]["data"][0]
+        self.assertEqual(chart["y"], ["livelihood_activity_instances"])
+        self.assertIn("status=Failed", chart["customdata"][0])
+        self.assertIn("asset=livelihood_activity_instances", chart["customdata"][0])
+
+    def test_filters_that_match_no_partitions(self):
+        """
+        Combining a root failure asset with a status that no failed partition has shows an empty page, not an error.
+        """
+        response = self.get(pipeline=PIPELINE, asset="livelihood_activity_instances", status="Not Started")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["partition_count"], 0)
+        self.assertEqual(response.context["failures"], [])
+        self.assertIsNone(response.context["heatmap"])
 
     def test_pipeline_status_filtered_by_group(self):
         """
         The pipeline status can be filtered by group, i.e. country for the BSS import pipeline.
         """
-        response = self.get(pipeline=self.pipeline, group="Niger")
-        self.assertEqual(response.status_code, 200)
+        response = self.get(pipeline=PIPELINE, group="Niger")
         self.assertEqual(response.context["partition_count"], 1)
-        self.assertEqual(response.context["heatmap"]["data"][0]["y"], [self.started_partition])
+        self.assertEqual(response.context["heatmap"]["data"][0]["y"], [NOT_STARTED_PARTITION])
 
     def test_kpi_cards_filter_by_status(self):
         """
         Each KPI card links to the page filtered by its status, and the active card links back to all statuses.
         """
-        kpis = {kpi["status"]: kpi for kpi in self.get(pipeline=self.pipeline).context["kpis"]}
-        self.assertIn("status=Complete", kpis["Complete"]["url"])
-        response = self.get(pipeline=self.pipeline, status="Complete", heatmap_page="1")
-        self.assertEqual(response.context["heatmap"]["data"][0]["y"], [self.complete_partition])
+        response = self.get(pipeline=PIPELINE, status="Complete", heatmap_page="1")
+        self.assertEqual(response.context["heatmap"]["data"][0]["y"], [COMPLETE_PARTITION])
         kpis = {kpi["status"]: kpi for kpi in response.context["kpis"]}
         self.assertTrue(kpis["Complete"]["is_active"])
         self.assertNotIn("status=", kpis["Complete"]["url"])
         # Changing a filter resets the pagination
-        self.assertNotIn("heatmap_page", kpis["Incomplete"]["url"])
+        self.assertNotIn("heatmap_page", kpis["Failed"]["url"])
 
     def test_pipeline_not_found(self):
         """
@@ -182,33 +250,31 @@ class PipelineStatusViewTestCase(TestCase):
 
     def test_pipeline_status_partition(self):
         """
-        The partition section shows the status of each asset, its runs, and the assets a launch would materialize.
+        The partition section shows the status of each asset and the error, with links to the Dagster UI.
         """
-        response = self.get(pipeline=self.pipeline, partition=self.started_partition)
+        response = self.get(pipeline=PIPELINE, partition=FAILED_PARTITION)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["partition_status"], "Incomplete")
+        self.assertEqual(response.context["partition_status"], "Failed")
         assets = response.context["assets"]
-        self.assertEqual(assets[0]["asset_key"], "corrected_files")
-        self.assertEqual(assets[0]["status"], "Materialized")
-        self.assertIsNotNone(assets[0]["last_materialized"])
-        self.assertEqual(assets[-1]["asset_key"], "imported_baseline")
-        self.assertEqual(assets[-1]["status"], "Missing")
-        self.assertEqual(response.context["partition_runs"], [])
-        self.assertTrue(response.context["can_launch"])
-        self.assertEqual(response.context["launch_assets"], [key.to_user_string() for key in self.asset_keys[1:]])
-        self.assertContains(response, "<svg")
-        self.assertContains(response, 'id="partition"')
+        self.assertEqual([asset["status"] for asset in assets], ["Materialized", "Failed", "Failed"])
+        self.assertEqual(
+            [asset["asset_key"] for asset in response.context["root_failures"]], ["livelihood_activity_instances"]
+        )
+        self.assertEqual(response.context["partition_run_url"], "/pipelines/runs/0123456789abcdef")
         self.assertEqual(
             response.context["bss_viewer_url"],
-            f"{reverse('viz:bss_viewer')}?{urlencode({'partition_key': self.started_partition})}",
+            f"{reverse('viz:bss_viewer')}?{urlencode({'partition_key': FAILED_PARTITION})}",
         )
+        self.assertContains(response, "WealthGroupCategoryLookup found multiple matches")
+        self.assertContains(response, "<svg")
+        self.assertContains(response, 'id="partition"')
 
     def test_pipeline_status_partition_not_found(self):
         """
         Partitions that don't exist return a 404.
         """
         with self.assertLogs("django.request", level="WARNING"):
-            response = self.get(pipeline=self.pipeline, partition="Mali~XX99~2020-01-01")
+            response = self.get(pipeline=PIPELINE, partition="Mali~XX99~2020-01-01")
         self.assertEqual(response.status_code, 404)
 
     def test_legacy_urls_redirect(self):
@@ -216,75 +282,21 @@ class PipelineStatusViewTestCase(TestCase):
         The urls of the earlier separate pipeline and partition pages redirect to the combined page.
         """
         self.client.force_login(self.user)
-        response = self.client.get(f"{reverse('viz:pipeline_status')}{self.pipeline}/{self.started_partition}/")
+        response = self.client.get(f"{reverse('viz:pipeline_status')}{PIPELINE}/{NOT_STARTED_PARTITION}/")
         self.assertRedirects(
             response,
-            f"{reverse('viz:pipeline_status')}?pipeline={self.pipeline}&partition=Niger%7ENE01%7E2021-01-01",
+            f"{reverse('viz:pipeline_status')}?pipeline={PIPELINE}&partition=Niger%7ENE01%7E2021-01-01",
             status_code=301,
         )
-        response = self.client.get(f"{reverse('viz:pipeline_status')}{self.pipeline}/")
-        self.assertRedirects(response, f"{reverse('viz:pipeline_status')}?pipeline={self.pipeline}", status_code=301)
 
     def test_snapshot_state(self):
         """
-        The snapshot endpoint reports when the snapshots were updated and whether a refresh is outstanding.
+        The snapshot endpoint reports when the snapshots were updated, for the page to poll.
         """
         self.client.force_login(self.user)
-        state = self.client.get(reverse("viz:pipeline_status_snapshot")).json()
-        self.assertIsNotNone(state["updated"])
-        self.assertFalse(state["refresh_requested"])
-
-    def test_refresh(self):
-        """
-        Refreshing records a request for the sensor, and returns to the page that made it.
-        """
-        self.client.force_login(self.user)
-        next_url = f"{reverse('viz:pipeline_status')}?pipeline={self.pipeline}"
-        response = self.client.post(reverse("viz:pipeline_status_refresh"), {"next": next_url})
-        self.assertRedirects(response, next_url)
-        self.assertIsNotNone(get_refresh_requested())
-        self.assertTrue(self.client.get(reverse("viz:pipeline_status_snapshot")).json()["refresh_requested"])
-
-    def test_refresh_ignores_unsafe_next_url(self):
-        """
-        Refreshing never redirects to another site.
-        """
-        self.client.force_login(self.user)
-        response = self.client.post(reverse("viz:pipeline_status_refresh"), {"next": "https://example.com/"})
-        self.assertRedirects(response, reverse("viz:pipeline_status"))
-
-    def test_launch(self):
-        """
-        Launching records a request for the sensor, once per partition, and the page shows it as requested.
-        """
-        self.client.force_login(self.user)
-        for _ in range(2):
-            response = self.client.post(
-                reverse("viz:pipeline_status_launch"),
-                {"pipeline": self.pipeline, "partition": self.started_partition},
-            )
-        self.assertRedirects(response, reverse("viz:pipeline_status"), fetch_redirect_response=False)
-        requests = list(get_launch_requests().values())
         self.assertEqual(
-            [(request.slug, request.partition_key) for request in requests], [(self.pipeline, self.started_partition)]
+            self.client.get(reverse("viz:pipeline_status_snapshot")).json(), {"updated": INDEX["updated"]}
         )
-        self.assertEqual(requests[0].requested_by, self.user.get_username())
-        self.assertIn("Run requested", str(list(get_messages(response.wsgi_request))[0]))
-        response = self.get(pipeline=self.pipeline, partition=self.started_partition)
-        self.assertIn(self.started_partition, response.context["pending_launches"])
-        self.assertContains(response, "Run requested")
-
-    def test_launch_complete_partition(self):
-        """
-        A complete partition has nothing to launch.
-        """
-        self.client.force_login(self.user)
-        response = self.client.post(
-            reverse("viz:pipeline_status_launch"), {"pipeline": self.pipeline, "partition": self.complete_partition}
-        )
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(get_launch_requests(), {})
-        self.assertIn("already materialized", str(list(get_messages(response.wsgi_request))[0]))
 
 
 class BSSViewerViewTestCase(TestCase):

@@ -9,8 +9,6 @@ from django.views.generic import RedirectView
 
 from .views import (
     BSSViewerView,
-    PipelineStatusLaunchView,
-    PipelineStatusRefreshView,
     PipelineStatusSnapshotView,
     PipelineStatusView,
 )
@@ -39,8 +37,6 @@ urlpatterns = [
     path("bss-viewer/", BSSViewerView.as_view(), name="bss_viewer"),
     path("pipeline-status/", PipelineStatusView.as_view(), name="pipeline_status"),
     path("pipeline-status/snapshot/", PipelineStatusSnapshotView.as_view(), name="pipeline_status_snapshot"),
-    path("pipeline-status/refresh/", PipelineStatusRefreshView.as_view(), name="pipeline_status_refresh"),
-    path("pipeline-status/launch/", PipelineStatusLaunchView.as_view(), name="pipeline_status_launch"),
     path("pipeline-status/<str:pipeline>/", LegacyPipelineStatusRedirectView.as_view()),
     path("pipeline-status/<str:pipeline>/<path:partition_key>/", LegacyPipelineStatusRedirectView.as_view()),
 ]
