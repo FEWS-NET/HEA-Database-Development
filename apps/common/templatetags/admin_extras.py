@@ -29,7 +29,7 @@ def get_dashboard_stats(context):
             Return the queryset for the model, without rows the user cannot see in the model's admin.
             """
             queryset = model.objects.all() if queryset is None else queryset
-            return admin.site.get_model_admin(model).filter_unpublished(request, queryset)
+            return admin.site.get_model_admin(model).filter_visible(request.user, queryset)
 
         activities = LivelihoodActivity.objects
         return {

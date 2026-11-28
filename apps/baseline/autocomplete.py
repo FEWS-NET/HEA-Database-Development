@@ -1,6 +1,7 @@
 from dal import autocomplete
 from django.contrib.auth.mixins import LoginRequiredMixin
 
+from .mixins import VisibleBaselineMixin
 from .models import (
     Community,
     LivelihoodStrategy,
@@ -10,7 +11,7 @@ from .models import (
 )
 
 
-class WealthGroupAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetView):
+class WealthGroupAutocomplete(VisibleBaselineMixin, LoginRequiredMixin, autocomplete.Select2QuerySetView):
     #  autocomplete endpoint for WealthGroup FK fields.
 
     def get_queryset(self):
@@ -25,10 +26,10 @@ class WealthGroupAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetVi
                 | WealthGroup.objects.filter(livelihood_zone_baseline__livelihood_zone__code__icontains=self.q)
                 | WealthGroup.objects.filter(wealth_group_category__code__icontains=self.q)
             )
-        return qs
+        return self.filter_visible(self.request.user, qs)
 
 
-class CommunityAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetView):
+class CommunityAutocomplete(VisibleBaselineMixin, LoginRequiredMixin, autocomplete.Select2QuerySetView):
     # autocomplete endpoint for Community FK fields.
 
     def get_queryset(self):
@@ -41,7 +42,7 @@ class CommunityAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetView
                 | Community.objects.filter(full_name__icontains=self.q)
                 | Community.objects.filter(livelihood_zone_baseline__livelihood_zone__code__icontains=self.q)
             )
-        return qs
+        return self.filter_visible(self.request.user, qs)
 
 
 class LivelihoodZoneAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetView):
@@ -58,8 +59,10 @@ class LivelihoodZoneAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySe
         return qs
 
 
-class LivelihoodZoneBaselineAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetView):
+class LivelihoodZoneBaselineAutocomplete(VisibleBaselineMixin, LoginRequiredMixin, autocomplete.Select2QuerySetView):
     # autocomplete endpoint for LivelihoodZoneBaseline FK fields
+
+    baseline_lookup = "pk"
 
     def get_queryset(self):
         qs = LivelihoodZoneBaseline.objects.select_related(
@@ -72,10 +75,10 @@ class LivelihoodZoneBaselineAutocomplete(LoginRequiredMixin, autocomplete.Select
                 | LivelihoodZoneBaseline.objects.filter(livelihood_zone__name_en__icontains=self.q)
                 | LivelihoodZoneBaseline.objects.filter(livelihood_zone__alternate_code__icontains=self.q)
             )
-        return qs
+        return self.filter_visible(self.request.user, qs)
 
 
-class LivelihoodStrategyAutocomplete(LoginRequiredMixin, autocomplete.Select2QuerySetView):
+class LivelihoodStrategyAutocomplete(VisibleBaselineMixin, LoginRequiredMixin, autocomplete.Select2QuerySetView):
     # autocomplete endpoint for LivelihoodStrategy FK fields
 
     def get_queryset(self):
@@ -89,4 +92,4 @@ class LivelihoodStrategyAutocomplete(LoginRequiredMixin, autocomplete.Select2Que
                 | LivelihoodStrategy.objects.filter(additional_identifier__icontains=self.q)
                 | LivelihoodStrategy.objects.filter(livelihood_zone_baseline__livelihood_zone__code__icontains=self.q)
             )
-        return qs
+        return self.filter_visible(self.request.user, qs)
