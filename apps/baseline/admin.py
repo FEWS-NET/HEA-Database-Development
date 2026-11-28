@@ -1,12 +1,9 @@
-import datetime
 import re
 from copy import deepcopy
 
 from django import forms
 from django.contrib import admin
 from django.contrib.gis.admin import GISModelAdmin
-from django.db.models import QuerySet
-from django.http import HttpRequest
 from django.utils.translation import gettext_lazy as _
 
 from common.fields import translation_fields
@@ -26,6 +23,7 @@ from .forms import (
     WealthGroupCharacteristicValueForm,
     WealthGroupForm,
 )
+from .mixins import VisibleBaselineAdminMixin
 from .models import (
     BaselineLivelihoodActivity,
     ButterProduction,
@@ -101,51 +99,6 @@ class WealthGroupSummaryValueListFilter(SummaryValueListFilter):
     community_field = "wealth_group__community"
 
 
-class PublishedBaselineAdminMixin:
-    """
-    Hide unpublished Livelihood Zone Baselines, and the data that belongs to them, from the Admin.
-
-    The mixin also limits foreign key choices to published instances when the related model's admin also
-    uses this mixin, so that unpublished baselines do not appear in drop-downs either.
-    """
-
-    baseline_lookup: str = "livelihood_zone_baseline"
-
-    def can_view_unpublished(self, request: HttpRequest) -> bool:
-        """
-        Return True if the user may see baselines that have not been published yet.
-        """
-        return request.user.has_perm("baseline.view_unpublished_livelihoodzonebaseline")
-
-    def filter_unpublished(self, request: HttpRequest, queryset: QuerySet) -> QuerySet:
-        """
-        Remove rows that belong to unpublished baselines unless the user may see them.
-        """
-        if self.can_view_unpublished(request):
-            return queryset
-        prefix = f"{self.baseline_lookup}__" if self.baseline_lookup else ""
-        today = datetime.datetime.now(datetime.timezone.utc).date()
-        return queryset.filter(**{f"{prefix}publication_date__lte": today})
-
-    def get_queryset(self, request: HttpRequest) -> QuerySet:
-        """
-        Return the admin queryset without rows that belong to unpublished baselines.
-        """
-        return self.filter_unpublished(request, super().get_queryset(request))
-
-    def formfield_for_foreignkey(self, db_field, request: HttpRequest, **kwargs):
-        """
-        Remove instances that belong to unpublished baselines from foreign key choices.
-        """
-        formfield = super().formfield_for_foreignkey(db_field, request, **kwargs)
-        related_model = db_field.remote_field.model
-        if formfield is not None and self.admin_site.is_registered(related_model):
-            related_admin = self.admin_site.get_model_admin(related_model)
-            if isinstance(related_admin, PublishedBaselineAdminMixin):
-                formfield.queryset = related_admin.filter_unpublished(request, formfield.queryset)
-        return formfield
-
-
 class SourceOrganizationAdmin(admin.ModelAdmin):
     list_display = (
         "name",
@@ -156,6 +109,7 @@ class SourceOrganizationAdmin(admin.ModelAdmin):
         "full_name",
         "description",
     ]
+    filter_horizontal = ("preview_groups",)
 
 
 class LivelihoodZoneAdmin(admin.ModelAdmin):
@@ -178,7 +132,7 @@ class LivelihoodZoneAdmin(admin.ModelAdmin):
         return super().get_queryset(request).select_related("country")
 
 
-class LivelihoodZoneBaselineCorrectionAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class LivelihoodZoneBaselineCorrectionAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     list_display = ("worksheet_name", "cell_range", "previous_value", "value", "correction_date", "author")
     list_filter = ("worksheet_name", "correction_date", "author")
     search_fields = (
@@ -196,7 +150,7 @@ class LivelihoodZoneBaselineCorrectionAdmin(PublishedBaselineAdminMixin, admin.M
     date_hierarchy = "correction_date"
 
 
-class LivelihoodZoneBaselineCorrectionInlineAdmin(PublishedBaselineAdminMixin, admin.StackedInline):
+class LivelihoodZoneBaselineCorrectionInlineAdmin(VisibleBaselineAdminMixin, admin.StackedInline):
     model = LivelihoodZoneBaselineCorrection
     list_display = ("worksheet_name", "cell_range", "previous_value", "value", "correction_date", "author")
     readonly_fields = ("correction_date",)
@@ -242,8 +196,8 @@ class GISModelAdminReadOnly(GISModelAdmin):
     gis_widget_kwargs = {"attrs": {"map_width": 1000, "modifiable": False, "disabled": True}}
 
 
-class LivelihoodZoneBaselineAdmin(PublishedBaselineAdminMixin, GISModelAdminReadOnly):
-    baseline_lookup = ""
+class LivelihoodZoneBaselineAdmin(VisibleBaselineAdminMixin, GISModelAdminReadOnly):
+    baseline_lookup = "pk"
     fieldsets = [
         (
             None,
@@ -265,6 +219,7 @@ class LivelihoodZoneBaselineAdmin(PublishedBaselineAdminMixin, GISModelAdminRead
                     "data_collection_start_date",
                     "data_collection_end_date",
                     "publication_date",
+                    "preview_groups",
                     "currency",
                     *translation_fields("description"),
                 ]
@@ -323,6 +278,7 @@ class LivelihoodZoneBaselineAdmin(PublishedBaselineAdminMixin, GISModelAdminRead
     )
     list_filter = ["source_organization", ("livelihood_zone__country", admin.RelatedOnlyFieldListFilter)]
     date_hierarchy = "reference_year_start_date"
+    filter_horizontal = ("preview_groups",)
     inlines = [
         LivelihoodZoneBaselineCorrectionInlineAdmin,
     ]
@@ -410,7 +366,7 @@ class LivelihoodZoneBaselineAdmin(PublishedBaselineAdminMixin, GISModelAdminRead
             return fieldsets
 
 
-class CommunityAdmin(PublishedBaselineAdminMixin, GISModelAdminReadOnly):
+class CommunityAdmin(VisibleBaselineAdminMixin, GISModelAdminReadOnly):
     form = CommunityForm
     fields = (
         "name",
@@ -472,7 +428,7 @@ class CommunityAdmin(PublishedBaselineAdminMixin, GISModelAdminReadOnly):
         return fields
 
 
-class LivelihoodStrategyAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class LivelihoodStrategyAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     form = LivelihoodStrategyForm
     fields = (
         "livelihood_zone_baseline",
@@ -541,7 +497,7 @@ class LivelihoodStrategyAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
         )
 
 
-class KeyParameterAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class KeyParameterAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "livelihood_strategy__livelihood_zone_baseline"
     autocomplete_fields = ("livelihood_strategy",)
     fields = (
@@ -583,7 +539,7 @@ class KeyParameterAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
         )
 
 
-class WealthGroupCharacteristicValueInlineAdmin(PublishedBaselineAdminMixin, admin.TabularInline):
+class WealthGroupCharacteristicValueInlineAdmin(VisibleBaselineAdminMixin, admin.TabularInline):
     baseline_lookup = "wealth_group__livelihood_zone_baseline"
     fields = ["wealth_characteristic", "value", "min_value", "max_value"]
     model = WealthGroupCharacteristicValue
@@ -631,7 +587,7 @@ class WealthGroupCharacteristicValueInlineAdmin(PublishedBaselineAdminMixin, adm
         return extra
 
 
-class LivelihoodActivityAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class LivelihoodActivityAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     form = LivelihoodActivityForm
 
     # Maps strategy_type to the subclass accessor name, its form, extra fieldsets,
@@ -922,7 +878,7 @@ class LivelihoodActivityAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
     ]
 
 
-class WealthGroupCharacteristicValueAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class WealthGroupCharacteristicValueAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "wealth_group__livelihood_zone_baseline"
     form = WealthGroupCharacteristicValueForm
     list_display = [
@@ -994,7 +950,7 @@ class WealthGroupCharacteristicValueAdmin(PublishedBaselineAdminMixin, admin.Mod
     get_wealth_characteristic_common_name.short_description = "Wealth characteristic name"
 
 
-class LivelihoodActivityInlineAdmin(PublishedBaselineAdminMixin, admin.StackedInline):
+class LivelihoodActivityInlineAdmin(VisibleBaselineAdminMixin, admin.StackedInline):
     model = LivelihoodActivity
     classes = ["collapse"]
     form = LivelihoodActivityForm
@@ -1332,7 +1288,7 @@ class CommunityRelatedOnlyFieldListFilter(admin.RelatedOnlyFieldListFilter):
         ]
 
 
-class WealthGroupAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class WealthGroupAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     change_form_template = "admin/baseline/wealthgroup/change_form.html"
     form = WealthGroupForm
     fields = (
@@ -1446,7 +1402,7 @@ class BaselineLivelihoodActivityAdmin(LivelihoodActivityAdmin):
         return False
 
 
-class LivelihoodProductCategoryAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class LivelihoodProductCategoryAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "baseline_livelihood_activity__livelihood_zone_baseline"
     fields = (
         "baseline_livelihood_activity",
@@ -1481,7 +1437,7 @@ class LivelihoodProductCategoryAdmin(PublishedBaselineAdminMixin, admin.ModelAdm
         )
 
 
-class SeasonalActivityAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class SeasonalActivityAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     fields = (
         "livelihood_zone_baseline",
         "seasonal_activity_type",
@@ -1534,7 +1490,7 @@ class SeasonalActivityAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
         return queryset, use_distinct
 
 
-class SeasonalActivityOccurrenceAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class SeasonalActivityOccurrenceAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     list_display = (
         "seasonal_activity",
         "community",
@@ -1586,7 +1542,7 @@ class SeasonalActivityOccurrenceAdmin(PublishedBaselineAdminMixin, admin.ModelAd
         return obj.seasonal_activity.is_key
 
 
-class CommunityCropProductionAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class CommunityCropProductionAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "community__livelihood_zone_baseline"
     fields = (
         "community",
@@ -1630,7 +1586,7 @@ class CommunityCropProductionAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin
     )
 
 
-class CommunityLivestockAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class CommunityLivestockAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "community__livelihood_zone_baseline"
     fields = (
         "community",
@@ -1666,7 +1622,7 @@ class CommunityLivestockAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
     )
 
 
-class MarketPriceAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class MarketPriceAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "community__livelihood_zone_baseline"
     fields = (
         "community",
@@ -1717,7 +1673,7 @@ class MarketPriceAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
     )
 
 
-class HazardAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class HazardAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "community__livelihood_zone_baseline"
     fields = (
         "community",
@@ -1751,7 +1707,7 @@ class HazardAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
     )
 
 
-class SeasonalProductionPerformanceAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class SeasonalProductionPerformanceAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "community__livelihood_zone_baseline"
     fields = (
         "community",
@@ -1779,7 +1735,7 @@ class SeasonalProductionPerformanceAdmin(PublishedBaselineAdminMixin, admin.Mode
     list_filter = ("community__livelihood_zone_baseline__livelihood_zone",)
 
 
-class EventAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class EventAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "community__livelihood_zone_baseline"
     fields = (
         "community",
@@ -1804,7 +1760,7 @@ class EventAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
     list_filter = ("community__livelihood_zone_baseline__livelihood_zone",)
 
 
-class ExpandabilityFactorAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class ExpandabilityFactorAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "wealth_group__livelihood_zone_baseline"
     fields = (
         "livelihood_strategy",
@@ -1850,7 +1806,7 @@ class ExpandabilityFactorAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
     )
 
 
-class CopingStrategyAdmin(PublishedBaselineAdminMixin, admin.ModelAdmin):
+class CopingStrategyAdmin(VisibleBaselineAdminMixin, admin.ModelAdmin):
     baseline_lookup = "wealth_group__livelihood_zone_baseline"
     fields = (
         "community",
