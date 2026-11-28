@@ -480,17 +480,24 @@ def get_livelihood_activity_regexes() -> list:
     unit_of_measure_labels = UnitOfMeasureLookup().prepare_lookup_df()["lookup_key"]
     unit_of_measure_pattern = r"(?P<unit_of_measure_id>" + "|".join(unit_of_measure_labels.map(re.escape)) + ")"
 
+    product_pattern = r"(?P<product_id>[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)"
+    season_pattern = r"(?P<season>season [123abc]|saison [123abc]|[123][a-z] season|[123][a-zà-ÿ] saison|r[eé]colte principale|principale r[eé]colte|gu|deyr+?)"
+    separator_pattern = r" *[:-]? *"
+
     placeholder_patterns = {
         "label_pattern": r"[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?",
-        "product_pattern": r"(?P<product_id>[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)",
+        "product_pattern": product_pattern,
+        # A product optionally followed by a season, e.g. 'arachide saison a' in 'arachide saison a: nbr unités'.
+        # Use product_pattern instead in regexes that capture the season separately, to avoid a duplicate group name.
+        "product_season_pattern": rf"{product_pattern}(?:{separator_pattern} {season_pattern})?",
         "payment_product_pattern": r"(?P<payment_product_id>[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)",
         "labor_pattern": r"(?P<product_id>(?:labou?r|travail|main-d'œuvre|pre-harvest labou?r|labour:? pre-harvest|harvest labou?r|labour:? harvest|post-harvest labou?r|labour:? post-harvest|travail:? pre-r[eéè]colte) *[:-]? *[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)",
-        "season_pattern": r"(?P<season>season [123abc]|saison [123abc]|[123][a-z] season|[123][a-zà-ÿ] saison|r[eé]colte principale|principale r[eé]colte|gu|deyr+?)",
+        "season_pattern": season_pattern,
         "age_gender_pattern": age_gender_pattern,
         "unit_of_measure_pattern": unit_of_measure_pattern,
         "nbr_pattern": r"(?:n[bo]?r?e?|no)\.?",
         "quantity_sold_pattern": r"(?:(?:quantité )?vendu(?:e|s|ss|es|ses)?|sold)",
-        "separator_pattern": r" *[:-]? *",
+        "separator_pattern": separator_pattern,
         "name_of_local_measure_pattern": r"(?:name of (?:local )?(?:meas(?:ure)?\.?)|nom(?: (?:de la mesure(?: locale?)?|de mesure locale?|du mesure|d'unité|mesure(?: locale?)?|unité de mesure))?)",
     }
     # Compile the regexes
@@ -530,6 +537,18 @@ def get_livelihood_activity_regular_expression_attributes(label: str) -> dict:
         match = pattern.fullmatch(label)
         if match:
             attributes.update(match.groupdict())
+
+            # Labels such as "Femmes - travail domestique" or "Construction - garçons/filles" contain a product and
+            # the household members who carry out the activity. A BSS often contains several rowsets for the same
+            # product that differ only by household members, so use the original text for the household members as
+            # the additional_identifier for the start of the Livelihood Strategy, so that the strategies are unique.
+            if (
+                is_start
+                and attributes["product_id"]
+                and attributes["household_labor_provider"]
+                and not attributes["additional_identifier"]
+            ):
+                attributes["additional_identifier"] = attributes["household_labor_provider"]
 
             # Map household_labor_provider to canonical values using TextChoices
             if "household_labor_provider" in attributes and attributes["household_labor_provider"]:
@@ -664,16 +683,32 @@ def get_all_label_attributes(
     # e.g. "fruits - orange/mandarine".  For any failing product_id lookups, attempt to split the label into a product
     # and an additional identifier and if we get a matching product and a non-null additional identifier, then accept
     # the match and update the additional_identifier attribute.
+    # Labels containing household members, e.g. "Femmes - construction - masonry", already have the household members
+    # as the additional_identifier, so for those labels we also attempt the match and keep both parts of the identifier,
+    # e.g. "femmes - masonry".
+    has_household_labor_provider = (
+        all_label_attributes.get("household_labor_provider", pd.Series("", index=all_label_attributes.index))
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .ne("")
+    )
     unrecognized_product_mask = (
         all_label_attributes["product_id"].isna()
         & all_label_attributes["product_id_original"].fillna("").astype(str).str.strip().ne("")
-        & all_label_attributes["additional_identifier"].fillna("").astype(str).str.strip().eq("")
+        & (
+            all_label_attributes["additional_identifier"].fillna("").astype(str).str.strip().eq("")
+            | has_household_labor_provider
+        )
     )
     for row, product_label in all_label_attributes.loc[unrecognized_product_mask, "product_id_original"].items():
         product_id, additional_identifier = classifiedproductlookup.get_prefix(product_label)
         if product_id and additional_identifier:
+            existing_identifier = str(all_label_attributes.at[row, "additional_identifier"] or "").strip()
             all_label_attributes.at[row, "product_id"] = product_id
-            all_label_attributes.at[row, "additional_identifier"] = additional_identifier
+            all_label_attributes.at[row, "additional_identifier"] = (
+                f"{existing_identifier} - {additional_identifier}" if existing_identifier else additional_identifier
+            )
 
     # Note that we don't support additional identifiers in the payment_product_id.
     all_label_attributes = classifiedproductlookup.do_lookup(
@@ -2016,6 +2051,16 @@ def get_instances_from_dataframe(
                             % (strategy_type, activity_attribute, label)
                         )
                         activity_attribute = None
+                elif activity_attribute == "income_expenditure_or_activity_notes":
+                    if livelihood_strategy["strategy_type"] in (
+                        LivelihoodStrategyType.FOOD_PURCHASE,
+                        LivelihoodStrategyType.OTHER_PURCHASE,
+                    ):
+                        activity_attribute = "expenditure"
+                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
+                        activity_attribute = "income"
+                    else:
+                        activity_attribute = "activity_notes"
 
                 # For Payment In Kind and Other Cash Income the attribute for payment_per_time sometimes uses a label
                 # that normally matches the price attribute.

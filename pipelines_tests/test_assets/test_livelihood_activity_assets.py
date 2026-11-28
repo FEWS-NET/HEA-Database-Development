@@ -359,6 +359,94 @@ class GetActivityLabelAttributesTestCase(TestCase):
         self.assertEqual(attributes_df.loc[0, "additional_identifier"], full_label)
         self.assertEqual(attributes_df.loc[0, "product_common_name_en"], product.common_name_en)
 
+    def test_get_all_label_attributes_uses_household_labor_provider_as_additional_identifier(self):
+        """
+        Labels containing a product and the household members doing the work use those members as the identifier.
+
+        A BSS often contains several rowsets for the same product that differ only by household members, e.g.
+        "Filles/garçons - construction" and "Femmes - construction" in BI02 Data2, so the household members must be
+        part of the additional_identifier to keep the Livelihood Strategies unique.
+        """
+        construction = ClassifiedProductFactory(cpc="S54HA", aliases=["construction"])
+        domestic_labor = ClassifiedProductFactory(cpc="S98HA", aliases=["travail domestique"])
+        labels = pd.Series(
+            [
+                "Filles/garçons - construction",
+                "Femmes - construction",
+                "Construction - garçons/filles",
+                "Femmes - travail domestique",
+            ]
+        )
+
+        attributes_df = get_all_label_attributes(
+            labels=labels,
+            activity_type=ActivityLabel.LivelihoodActivityType.OTHER_CASH_INCOME,
+            country_code=None,
+            livelihood_zone_id=None,
+        )
+
+        self.assertEqual(
+            list(attributes_df["product_id"]),
+            [construction.pk, construction.pk, construction.pk, domestic_labor.pk],
+        )
+        self.assertEqual(
+            list(attributes_df["additional_identifier"]),
+            ["filles/garçons", "femmes", "garçons/filles", "femmes"],
+        )
+        self.assertEqual(list(attributes_df["household_labor_provider"]), ["children", "women", "children", "women"])
+        self.assertTrue(attributes_df["is_start"].all())
+
+    def test_get_all_label_attributes_household_labor_provider_keeps_product_prefix_recovery(self):
+        construction = ClassifiedProductFactory(cpc="S54HA", aliases=["construction"])
+
+        attributes_df = get_all_label_attributes(
+            labels=pd.Series(["Femmes - construction - masonry"]),
+            activity_type=ActivityLabel.LivelihoodActivityType.OTHER_CASH_INCOME,
+            country_code=None,
+            livelihood_zone_id=None,
+        )
+
+        self.assertEqual(attributes_df.loc[0, "product_id"], construction.pk)
+        self.assertEqual(attributes_df.loc[0, "additional_identifier"], "femmes - masonry")
+        self.assertEqual(attributes_df.loc[0, "household_labor_provider"], "women")
+
+    def test_get_all_label_attributes_splits_trailing_season_from_product(self):
+        """
+        A season trailing the product in a label is split off, so both the product and the season are recognized.
+        """
+        # Use a CPC code that isn't in the reference data loaded by the migrations, so that the factory creates it
+        # with the aliases we need, rather than returning the existing instance.
+        product = ClassifiedProductFactory(
+            cpc="R09999AR",
+            common_name_en="Test groundnuts",
+            description_en="Test groundnuts",
+            aliases=["arachide"],
+        )
+        country = CountryFactory()
+        season_a = SeasonFactory(
+            country=country, name_en=f"{country.iso_en_ro_name}, Harvest A", aliases=["saison a"], purpose=""
+        )
+        season_b = SeasonFactory(
+            country=country, name_en=f"{country.iso_en_ro_name}, Harvest B", aliases=["saison b"], purpose=""
+        )
+
+        attributes_df = get_all_label_attributes(
+            labels=pd.Series(
+                ["Arachide saison A", "Arachide saison B: nbr unités", "Arachide - saison A: kg produits"]
+            ),
+            activity_type=LIVELIHOOD_ACTIVITY,
+            country_code=country.iso3166a2,
+            livelihood_zone_id=None,
+        )
+
+        self.assertEqual(list(attributes_df["product_id"]), [product.pk, product.pk, product.pk])
+        self.assertEqual(list(attributes_df["season"]), [season_a.name_en, season_b.name_en, season_a.name_en])
+        self.assertEqual(
+            list(attributes_df["attribute"]),
+            ["income_expenditure_or_activity_notes", "number_of_local_measures", "quantity_produced"],
+        )
+        self.assertEqual(list(attributes_df["additional_identifier"]), ["", "", ""])
+
     def test_get_completeness_dataframe_with_no_rows(self):
         column = "income"
         summary_df = pd.DataFrame(
