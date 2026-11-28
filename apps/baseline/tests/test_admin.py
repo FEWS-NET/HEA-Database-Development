@@ -25,13 +25,13 @@ from baseline.admin import (
     LivelihoodZoneBaselineAdmin,
     LivelihoodZoneBaselineCorrectionInlineAdmin,
     MarketPriceAdmin,
-    PublishedBaselineAdminMixin,
     SeasonalActivityAdmin,
     SeasonalActivityOccurrenceAdmin,
     SeasonalProductionPerformanceAdmin,
     WealthGroupAdmin,
     WealthGroupCharacteristicValueAdmin,
 )
+from baseline.mixins import VisibleBaselineAdminMixin
 from baseline.models import (
     CommunityCropProduction,
     CommunityLivestock,
@@ -70,6 +70,7 @@ from baseline.tests.factories import (
 from common.tests.factories import (
     ClassifiedProductFactory,
     CurrencyFactory,
+    GroupFactory,
     UnitOfMeasureFactory,
     UserFactory,
 )
@@ -1199,7 +1200,7 @@ class WealthGroupCharacteristicValueAdminTestCase(TestCase):
                 self.assertNotIn(str(filter_value[1]), result_list_str)
 
 
-class PublishedBaselineAdminTestCase(TestCase):
+class VisibleBaselineAdminTestCase(TestCase):
     """
     Test that the Admin hides unpublished Livelihood Zone Baselines and their related data from staff users.
     """
@@ -1207,7 +1208,7 @@ class PublishedBaselineAdminTestCase(TestCase):
     @classmethod
     def setUpTestData(cls):
         """
-        Create published, future-dated and undated baselines with related data, a staff user and a superuser.
+        Create published, future-dated and undated baselines with related data, and users with different access.
         """
         today = datetime.now(timezone.utc).date()
         published_baselines = [
@@ -1215,26 +1216,36 @@ class PublishedBaselineAdminTestCase(TestCase):
             LivelihoodZoneBaselineFactory(publication_date=today),
         ]
         cls.unpublished_baseline = LivelihoodZoneBaselineFactory(publication_date=None)
-        unpublished_baselines = [
-            cls.unpublished_baseline,
-            LivelihoodZoneBaselineFactory(publication_date=today + timedelta(days=30)),
-        ]
+        future_baseline = LivelihoodZoneBaselineFactory(publication_date=today + timedelta(days=30))
         cls.published_ids = {baseline.pk for baseline in published_baselines}
-        cls.all_ids = cls.published_ids | {baseline.pk for baseline in unpublished_baselines}
-        for baseline in published_baselines + unpublished_baselines:
+        cls.all_ids = cls.published_ids | {cls.unpublished_baseline.pk, future_baseline.pk}
+        for baseline in [*published_baselines, cls.unpublished_baseline, future_baseline]:
             # Also creates a Community, Wealth Group and Livelihood Strategy for each baseline
             WealthGroupCharacteristicValueFactory(wealth_group__livelihood_zone_baseline=baseline)
             KeyParameterFactory(livelihood_strategy__livelihood_zone_baseline=baseline)
             CommunityCropProductionFactory(community__livelihood_zone_baseline=baseline)
 
-        # A staff user that can view all baseline data, but not unpublished baselines
-        cls.staff_user = UserFactory(is_superuser=False, is_staff=True)
-        cls.staff_user.user_permissions.add(
-            *Permission.objects.filter(content_type__app_label="baseline", codename__startswith="view_").exclude(
-                codename="view_unpublished_livelihoodzonebaseline"
-            )
-        )
+        # Staff users that can view all baseline data, but not unpublished baselines
+        view_permissions = Permission.objects.filter(
+            content_type__app_label="baseline", codename__startswith="view_"
+        ).exclude(codename="view_unpublished_livelihoodzonebaseline")
+        cls.staff_user, cls.baseline_preview_user, cls.organization_preview_user = [
+            UserFactory(is_superuser=False, is_staff=True) for _ in range(3)
+        ]
+        for user in [cls.staff_user, cls.baseline_preview_user, cls.organization_preview_user]:
+            user.user_permissions.add(*view_permissions)
+        # Preview access to one unpublished baseline directly, and to the other through its source organization
+        cls.unpublished_baseline.preview_groups.add(GroupFactory())
+        cls.baseline_preview_user.groups.add(*cls.unpublished_baseline.preview_groups.all())
+        future_baseline.source_organization.preview_groups.add(GroupFactory())
+        cls.organization_preview_user.groups.add(*future_baseline.source_organization.preview_groups.all())
         cls.superuser = UserFactory(is_superuser=True, is_staff=True)
+        cls.visible_ids = {
+            cls.staff_user: cls.published_ids,
+            cls.baseline_preview_user: cls.published_ids | {cls.unpublished_baseline.pk},
+            cls.organization_preview_user: cls.published_ids | {future_baseline.pk},
+            cls.superuser: cls.all_ids,
+        }
 
     def get_baseline_ids(self, model_admin, user) -> set[int]:
         """
@@ -1242,12 +1253,13 @@ class PublishedBaselineAdminTestCase(TestCase):
         """
         request = RequestFactory().get("/")
         request.user = user
-        path = f"{model_admin.baseline_lookup}__pk" if model_admin.baseline_lookup else "pk"
+        lookup = model_admin.baseline_lookup
+        path = lookup if lookup == "pk" else f"{lookup}__pk"
         return set(model_admin.get_queryset(request).values_list(path, flat=True))
 
-    def test_staff_user_only_sees_published_baselines_and_superuser_sees_all(self):
+    def test_users_only_see_published_baselines_and_their_previews(self):
         """
-        Staff users only see published baselines and their related data, while superusers see everything.
+        Staff users only see published baselines and those they can preview, while superusers see everything.
         """
         baseline_model_admins = [
             model_admin
@@ -1255,15 +1267,14 @@ class PublishedBaselineAdminTestCase(TestCase):
             if model._meta.app_label == "baseline" and model not in (SourceOrganization, LivelihoodZone)
         ]
         for model_admin in baseline_model_admins:
-            with self.subTest(model_admin=type(model_admin).__name__):
-                self.assertIsInstance(model_admin, PublishedBaselineAdminMixin)
-                superuser_ids = self.get_baseline_ids(model_admin, self.superuser)
-                # Staff users see exactly the published part of what superusers see
-                self.assertEqual(
-                    self.get_baseline_ids(model_admin, self.staff_user), superuser_ids & self.published_ids
-                )
-                if model_admin.model in (LivelihoodZoneBaseline, WealthGroup, KeyParameter, CommunityCropProduction):
-                    self.assertEqual(superuser_ids, self.all_ids)
+            self.assertIsInstance(model_admin, VisibleBaselineAdminMixin, type(model_admin).__name__)
+            superuser_ids = self.get_baseline_ids(model_admin, self.superuser)
+            if model_admin.model in (LivelihoodZoneBaseline, WealthGroup, KeyParameter, CommunityCropProduction):
+                self.assertEqual(superuser_ids, self.all_ids)
+            for user, visible_ids in self.visible_ids.items():
+                with self.subTest(model_admin=type(model_admin).__name__, user=user.username):
+                    # Each user sees exactly the part of what superusers see that belongs to their visible baselines
+                    self.assertEqual(self.get_baseline_ids(model_admin, user), superuser_ids & visible_ids)
 
         # The changelist, change and home pages behave the same way
         changelist_url = reverse("admin:baseline_livelihoodzonebaseline_changelist")
@@ -1275,6 +1286,9 @@ class PublishedBaselineAdminTestCase(TestCase):
         self.assertRedirects(self.client.get(change_url), reverse("admin:index"))
         # The dashboard stats count one Wealth Group Characteristic Value per baseline
         self.assertEqual(self.get_dashboard_stats()[:2], ["2", "2"])
+        self.client.force_login(self.baseline_preview_user)
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+        self.assertEqual(self.get_dashboard_stats()[:2], ["3", "3"])
         self.client.force_login(self.superuser)
         response = self.client.get(changelist_url)
         self.assertEqual({obj.pk for obj in response.context["cl"].result_list}, self.all_ids)
