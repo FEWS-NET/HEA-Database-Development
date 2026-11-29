@@ -367,13 +367,19 @@ def get_workbook_metadata(content: bytes, modified: datetime.datetime | None) ->
     `file_hash` is the first 8 characters of the SHA-512 hash of the file content.
     `file_modified` is the modified date and time of the file, if known.
     `file_size` is the size of the file in bytes, formatted with thousands separators, e.g. "1,438,754".
-    `missing_worksheets` lists the worksheets used by the pipelines that are not present in the workbook.
+    `missing_worksheets` lists the worksheets used by the pipelines that are not present in the workbook, ignoring
+    spaces and case in the worksheet names, so 'Data 2' counts as 'Data2', the same as in `get_bss_dataframe`.
     `worksheet_errors` is a Markdown table of the number of each type of error in each worksheet that contains errors,
     with the worksheets in workbook order, followed by a Total row. There is a column for every error type in
     ERROR_TYPES, so that the tables for different BSSs are consistent.
     """
     sheet_names, worksheet_errors = get_worksheet_errors(content)
-    missing_worksheets = [sheet_name for sheet_name in PIPELINE_WORKSHEETS if sheet_name not in sheet_names]
+    normalized_sheet_names = {sheet_name.replace(" ", "").lower() for sheet_name in sheet_names}
+    missing_worksheets = [
+        sheet_name
+        for sheet_name in PIPELINE_WORKSHEETS
+        if sheet_name.replace(" ", "").lower() not in normalized_sheet_names
+    ]
 
     found_error_types = set().union(*worksheet_errors.values())
     error_types = ERROR_TYPES + sorted(found_error_types.difference(ERROR_TYPES))
@@ -595,7 +601,20 @@ def get_bss_dataframe(
     stripped text fully matches one of these patterns is treated as blank
     """
     try:
-        df = pd.read_excel(filepath_or_buffer, bss_sheet, header=None)
+        with pd.ExcelFile(filepath_or_buffer) as excel_file:
+            sheet_name = bss_sheet
+            if sheet_name not in excel_file.sheet_names:
+                # Some BSSs name the worksheet with a space, e.g. 'Data 2' instead of 'Data2', so use a worksheet
+                # whose name matches ignoring spaces and case.
+                sheet_name = next(
+                    (
+                        name
+                        for name in excel_file.sheet_names
+                        if name.replace(" ", "").lower() == bss_sheet.replace(" ", "").lower()
+                    ),
+                    bss_sheet,
+                )
+            df = excel_file.parse(sheet_name, header=None)
     except ValueError:
         # The requested worksheet does not exist in the file
         return Output(
