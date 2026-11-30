@@ -334,6 +334,18 @@ class LivelihoodZoneBaselineViewSet(BaseModelViewSet):
             return LivelihoodZoneBaselineGeoSerializer  # Use GeoFeatureModelSerializer for GeoJSON
         return LivelihoodZoneBaselineSerializer
 
+    def get_queryset(self):
+        """
+        Avoid loading the large geography columns that the response does not use.
+
+        GeoJSON serves the simplified geography, and only falls back to the full geography (loaded on demand) for a
+        baseline that has not been simplified yet. The other formats do not include a geography at all.
+        """
+        queryset = super().get_queryset()
+        if self.get_serializer_class() is LivelihoodZoneBaselineGeoSerializer:
+            return queryset.defer("geography")
+        return queryset.defer("geography", "simplified_geography")
+
     @method_decorator(cache_page(60 * 60 * 24))  # Cache on server for 24 hours - must be above condition per RFC 9110
     @method_decorator(condition(etag_func=get_baseline_etag, last_modified_func=get_baseline_last_modified))
     def list(self, request, *args, **kwargs):

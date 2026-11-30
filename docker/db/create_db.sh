@@ -1,5 +1,9 @@
 #!/bin/sh
-psql --set=CLIENT=$CLIENT --set=APP=$APP --set=ENV=$ENV --set=POSTGRES_PASSWORD=$POSTGRES_PASSWORD --set=CREATE_TEMPLATE=${CREATE_TEMPLATE:-false} -d postgres --echo-all << EOF
+# Connect as the superuser explicitly: docker-compose.yml sets PGUSER to the application role, which this script
+# creates, so it doesn't exist yet. Previous PostGIS images included upstream's 10_postgis.sh init script, which runs
+# first and is sourced into the entrypoint's shell, and its `export PGUSER="$POSTGRES_USER"` hid this. The PostGIS
+# built from source in our Dockerfile doesn't include that script.
+psql --username="${POSTGRES_USER:-postgres}" --set=CLIENT=$CLIENT --set=APP=$APP --set=ENV=$ENV --set=POSTGRES_PASSWORD=$POSTGRES_PASSWORD --set=CREATE_TEMPLATE=${CREATE_TEMPLATE:-false} -d postgres --echo-all << EOF
 
 \set DATABASE :CLIENT :APP :ENV
 \set OWNER :CLIENT :APP :ENV

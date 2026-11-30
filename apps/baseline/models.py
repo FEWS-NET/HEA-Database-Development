@@ -337,6 +337,19 @@ class LivelihoodZoneBaseline(common_models.Model):
         LivelihoodZone, db_column="livelihood_zone_code", on_delete=models.RESTRICT, verbose_name=_("Livelihood Zone")
     )
     geography = models.MultiPolygonField(geography=True, dim=2, blank=True, null=True, verbose_name=_("geography"))
+    simplified_geography = models.MultiPolygonField(
+        geography=True,
+        dim=2,
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name=_("simplified geography"),
+        help_text=_(
+            "A display-only copy of the geography with fewer vertices, simplified together with the neighbouring "
+            "Livelihood Zone Baselines so that shared borders still match. Populated by the "
+            "simplify_geographies management command."
+        ),
+    )
 
     primary_livelihood_system = models.ForeignKey(
         LivelihoodSystem,
@@ -641,6 +654,18 @@ class LivelihoodZoneBaseline(common_models.Model):
     @property
     def annual_kcals_cost(self):
         return self._annual_kcals_cost
+
+    @property
+    def display_geography(self):
+        """
+        Return the geography to draw on a map: the simplified geography if it has been populated, otherwise the full one.
+
+        The simplified geography is missing for a baseline whose geography was loaded after the last run of the
+        simplify_geographies management command.
+        """
+        if self.simplified_geography is not None:
+            return self.simplified_geography
+        return self.geography
 
     def calculate_fields(self):
         self._annual_kcals_cost = self._get_annual_kcals_cost()

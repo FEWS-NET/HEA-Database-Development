@@ -10,7 +10,7 @@ from io import BytesIO
 import django
 import pandas as pd
 import requests
-from dagster import OpExecutionContext, job, op
+from dagster import In, Nothing, OpExecutionContext, Out, job, op
 from django.contrib.gis.geos import GEOSGeometry, MultiPolygon, Polygon
 from django.db import models, transaction
 from gdrivefs.core import GoogleDriveFile
@@ -26,6 +26,9 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "hea.settings.production")
 # Configure Django with our custom settings before importing any Django classes
 django.setup()
 
+from baseline.geography import (  # NOQA: E402
+    simplify_livelihood_zone_baseline_geographies,
+)
 from baseline.lookups import CommunityLookup  # NOQA: E402
 from baseline.models import (  # NOQA: E402
     Community,
@@ -584,7 +587,7 @@ def load_all_community_aliases(context: OpExecutionContext):
             context.log.info(f"Skipped {len(unchanged_aliases)} Communities with unchanged aliases")
 
 
-@op
+@op(out=Out(Nothing))
 def load_all_fewsnet_geographies(context: OpExecutionContext):
     """
     Load all Livelihood Zone Baseline geographies from the FEWS NET Data Warehouse via the API.
@@ -708,6 +711,20 @@ def update_metadata():
     load_all_community_aliases()
 
 
+@op(ins={"start": In(Nothing)})
+def simplify_all_geographies(context: OpExecutionContext):
+    """
+    Populate the simplified display geographies for all Livelihood Zone Baselines.
+    """
+    result = simplify_livelihood_zone_baseline_geographies()
+    for strategy, error in result.failed_strategies.items():
+        context.log.warning(f"Strategy {strategy} is not available: {error.strip()}")
+    context.log.info(
+        f"Simplified {result.baselines} geographies in {result.layers} layers using {result.strategy} "
+        f"(tolerance {result.tolerance}): {result.updated} updated, {result.cleared} cleared"
+    )
+
+
 @job
 def load_all_geographies():
-    load_all_fewsnet_geographies()
+    simplify_all_geographies(start=load_all_fewsnet_geographies())
