@@ -517,14 +517,18 @@ class BSSViewerView(PipelineStatusMixin, TemplateView):
             # shortcut: openpyxl can't read .xls files and no current BSS is one, use xlrd if .xls BSSs are loaded
             context["error"] = "Only .xlsx and .xlsm files can be displayed."
             return context
+        # The pipeline saves the rows from a worksheet named e.g. 'Data 2' as 'Data2', see get_bss_dataframe
+        pipeline_sheet_name = next(
+            (name for name in INSTANCES_ASSETS if name.lower() == sheet_name.replace(" ", "").lower()), sheet_name
+        )
         context.update(
             {
                 "sheet_names": sheet_names,
                 "sheet_name": sheet_name,
                 "columns": [get_column_letter(number) for number in range(1, len(rows[0]) + 1)] if rows else [],
                 "rows": rows,
-                "row_sources": get_row_sources(partition_key, sheet_name),
-                "frozen_rows": FROZEN_ROWS.get(sheet_name, range(0)),
+                "row_sources": get_row_sources(partition_key, pipeline_sheet_name),
+                "frozen_rows": FROZEN_ROWS.get(pipeline_sheet_name, range(0)),
             }
         )
         return context
