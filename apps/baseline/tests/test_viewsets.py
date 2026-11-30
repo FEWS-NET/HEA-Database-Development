@@ -8630,11 +8630,14 @@ class VisibleBaselineViewSetTestCase(APITestCase):
                     self.client.logout()
                     if user.is_authenticated:
                         self.client.force_login(user)
-                    response = self.client.get(url)
                     if baseline_ids & visible_ids or user == self.superuser:
+                        response = self.client.get(url)
                         self.assertEqual(response.status_code, 200)
                         # Read the file, so that the test client closes it
                         response.getvalue()
                         self.assertEqual("private" in response.headers.get("Cache-Control", ""), private)
                     else:
+                        # Capture the expected "Not Found" warning, so that the test output stays clean
+                        with self.assertLogs("django.request", level="WARNING"):
+                            response = self.client.get(url)
                         self.assertEqual(response.status_code, 404)
