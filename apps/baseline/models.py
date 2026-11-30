@@ -749,6 +749,7 @@ class LivelihoodZoneBaselineCorrection(common_models.Model):
         TIMELINE = "Timeline", _("Timeline")
         SEAS_CAL = "Seas Cal", _("Seas Cal")
         EXP_FACTORS = "Exp factors", _("Exp factors")
+        GRAPHS = "Graphs", _("Graphs")
 
     livelihood_zone_baseline = models.ForeignKey(
         LivelihoodZoneBaseline,
