@@ -1,9 +1,12 @@
+import json
 import re
 from datetime import datetime
 
 from bs4 import BeautifulSoup
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
+from django.contrib.gis.geos import MultiPolygon, Polygon
+from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase
@@ -30,6 +33,7 @@ from baseline.admin import (
     WealthGroupAdmin,
     WealthGroupCharacteristicValueAdmin,
 )
+from baseline.forms import parse_geojson_multipolygon
 from baseline.models import (
     CommunityCropProduction,
     CommunityLivestock,
@@ -63,6 +67,7 @@ from baseline.tests.factories import (
     WealthGroupCharacteristicValueFactory,
     WealthGroupFactory,
 )
+from baseline.widgets import GeoJSONEditorWidget
 from common.tests.factories import (
     ClassifiedProductFactory,
     CurrencyFactory,
@@ -411,6 +416,196 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertTrue(LivelihoodZoneBaseline.objects.all().count(), current_count + 1)
         self.assertTrue(LivelihoodZoneBaseline.objects.filter(livelihood_zone=livelihood_zone).exists())
+
+
+def square_geojson_geometry(x: float, y: float, size: float = 1.0) -> dict:
+    """
+    Return a GeoJSON Polygon geometry for a square with its lower-left corner at (x, y).
+
+    Used to build small, valid test geographies.
+    """
+    return {
+        "type": "Polygon",
+        "coordinates": [[[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]],
+    }
+
+
+class ParseGeoJSONMultiPolygonTestCase(SimpleTestCase):
+    """
+    Tests for converting admin-supplied GeoJSON into a LivelihoodZoneBaseline geography.
+    """
+
+    def test_feature_collection_is_merged_into_multipolygon(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)},
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(35, 10)},
+            ],
+        }
+        geometry = parse_geojson_multipolygon(json.dumps(geojson))
+        self.assertIsInstance(geometry, MultiPolygon)
+        self.assertEqual(geometry.srid, 4326)
+        self.assertEqual(geometry.num_geom, 2)
+
+    def test_legacy_crs_is_transformed_to_wgs84(self):
+        geojson = {
+            "type": "Feature",
+            "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::3857"}},
+            "properties": {},
+            "geometry": square_geojson_geometry(3339584.72, 1118889.97, 111319.49),
+        }
+        geometry = parse_geojson_multipolygon(json.dumps(geojson))
+        self.assertEqual(geometry.srid, 4326)
+        min_x, min_y, max_x, max_y = geometry.extent
+        self.assertAlmostEqual(min_x, 30, places=3)
+        self.assertAlmostEqual(min_y, 10, places=3)
+        self.assertAlmostEqual(max_x, 31, places=3)
+
+    def test_non_polygon_geometry_is_rejected(self):
+        with self.assertRaisesMessage(ValidationError, "Point"):
+            parse_geojson_multipolygon(json.dumps({"type": "Point", "coordinates": [30, 10]}))
+
+    def test_invalid_geometry_is_rejected(self):
+        bowtie = {"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]]}
+        with self.assertRaisesMessage(ValidationError, "not valid"):
+            parse_geojson_multipolygon(json.dumps(bowtie))
+
+
+class LivelihoodZoneBaselineGeoJSONAdminTestCase(TestCase):
+    """
+    Tests for setting a LivelihoodZoneBaseline geography from GeoJSON in the admin.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        User.objects.create_superuser(username="admin", password="admin", email="admin@hea.org")
+        cls.baseline_without_geography = LivelihoodZoneBaselineFactory(geography=None)
+        cls.baseline_with_geography = LivelihoodZoneBaselineFactory(
+            geography=MultiPolygon(Polygon.from_bbox((40, 5, 41, 6)), srid=4326)
+        )
+
+    def setUp(self):
+        self.client.login(username="admin", password="admin")
+
+    def change_url(self, baseline: LivelihoodZoneBaseline) -> str:
+        """
+        Return the admin change URL for a baseline.
+        """
+        return reverse("admin:baseline_livelihoodzonebaseline_change", args=[baseline.pk])
+
+    def change_form_data(self, baseline: LivelihoodZoneBaseline, **extra) -> dict:
+        """
+        Return POST data for the admin change form that preserves the baseline's existing values.
+        """
+        data = {
+            "name_en": baseline.name_en,
+            "livelihood_zone": baseline.livelihood_zone_id,
+            "primary_livelihood_system": baseline.primary_livelihood_system_id,
+            "source_organization": baseline.source_organization_id,
+            "bss_language": baseline.bss_language,
+            "currency": baseline.currency_id,
+            "reference_year_start_date": baseline.reference_year_start_date.isoformat(),
+            "reference_year_end_date": baseline.reference_year_end_date.isoformat(),
+            "population_source": baseline.population_source,
+            "population_estimate": baseline.population_estimate,
+            "corrections-TOTAL_FORMS": "0",
+            "corrections-INITIAL_FORMS": "0",
+            "corrections-MIN_NUM_FORMS": "0",
+            "corrections-MAX_NUM_FORMS": "1000",
+        }
+        data.update(extra)
+        return data
+
+    def assert_extent(self, baseline: LivelihoodZoneBaseline, expected: tuple[float, ...]):
+        """
+        Assert that the baseline's saved geography has the expected extent, allowing for reprojection drift.
+        """
+        baseline.refresh_from_db()
+        for actual_value, expected_value in zip(baseline.geography.extent, expected, strict=True):
+            self.assertAlmostEqual(actual_value, expected_value, places=9)
+
+    def assert_saved(self, response):
+        """
+        Assert that the change form was saved, showing the form errors if it was not.
+        """
+        if response.status_code != 302:
+            self.fail(f"Change form was not saved: {response.context['adminform'].form.errors.as_data()}")
+
+    def test_upload_geojson_file_sets_geography(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "features": [{"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)}],
+        }
+        geojson_file = SimpleUploadedFile(
+            "zone.geojson", json.dumps(geojson).encode(), content_type="application/geo+json"
+        )
+        response = self.client.post(
+            self.change_url(self.baseline_without_geography),
+            self.change_form_data(self.baseline_without_geography, geography_geojson_file=geojson_file),
+        )
+        self.assert_saved(response)
+        self.baseline_without_geography.refresh_from_db()
+        self.assertIsInstance(self.baseline_without_geography.geography, MultiPolygon)
+        self.assertEqual(self.baseline_without_geography.geography.extent, (30.0, 10.0, 31.0, 11.0))
+
+    def test_pasted_geojson_replaces_existing_geography(self):
+        response = self.client.post(
+            self.change_url(self.baseline_with_geography),
+            self.change_form_data(
+                self.baseline_with_geography,
+                geography_geojson=json.dumps(square_geojson_geometry(30, 10)),
+            ),
+        )
+        self.assert_saved(response)
+        self.assert_extent(self.baseline_with_geography, (30.0, 10.0, 31.0, 11.0))
+
+    def test_save_without_geojson_keeps_existing_geography(self):
+        response = self.client.post(
+            self.change_url(self.baseline_with_geography),
+            self.change_form_data(self.baseline_with_geography),
+        )
+        self.assert_saved(response)
+        self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
+
+    def test_invalid_geojson_shows_error_and_keeps_geography(self):
+        response = self.client.post(
+            self.change_url(self.baseline_with_geography),
+            self.change_form_data(
+                self.baseline_with_geography,
+                geography_geojson=json.dumps({"type": "Point", "coordinates": [30, 10]}),
+            ),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("geography_geojson", response.context["adminform"].form.errors)
+        self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
+
+    def test_geography_map_is_not_submitted(self):
+        response = self.client.get(self.change_url(self.baseline_with_geography))
+        soup = BeautifulSoup(response.content, "html.parser")
+        textarea = soup.select_one(".field-geography textarea")
+        self.assertIsNotNone(textarea)
+        self.assertFalse(textarea.get("name"))
+
+    def test_editor_text_submitted_as_file_sets_geography(self):
+        editor_file = SimpleUploadedFile(
+            GeoJSONEditorWidget.EDITOR_FILE_NAME, json.dumps(square_geojson_geometry(30, 10)).encode()
+        )
+        response = self.client.post(
+            self.change_url(self.baseline_with_geography),
+            self.change_form_data(self.baseline_with_geography, geography_geojson_file=editor_file),
+        )
+        self.assert_saved(response)
+        self.assert_extent(self.baseline_with_geography, (30.0, 10.0, 31.0, 11.0))
+
+    def test_remove_geography(self):
+        response = self.client.post(
+            self.change_url(self.baseline_with_geography),
+            self.change_form_data(self.baseline_with_geography, remove_geography="on"),
+        )
+        self.assert_saved(response)
+        self.baseline_with_geography.refresh_from_db()
+        self.assertIsNone(self.baseline_with_geography.geography)
 
 
 class LivelihoodStrategyAdminTestCase(TestCase):

@@ -1,9 +1,15 @@
+import json
 import re
 from copy import deepcopy
 
 from django import forms
 from django.contrib import admin
+from django.contrib.admin.utils import unquote
 from django.contrib.gis.admin import GISModelAdmin
+from django.contrib.gis.db.models import GeometryField
+from django.core.exceptions import PermissionDenied
+from django.http import Http404, HttpResponse
+from django.urls import path
 from django.utils.translation import gettext_lazy as _
 
 from common.fields import translation_fields
@@ -14,6 +20,7 @@ from .forms import (
     FoodPurchaseForm,
     LivelihoodActivityForm,
     LivelihoodStrategyForm,
+    LivelihoodZoneBaselineForm,
     MeatProductionForm,
     MilkProductionForm,
     OtherCashIncomeForm,
@@ -61,6 +68,7 @@ from .models import (
     WealthGroupCharacteristicValue,
     WildFoodGathering,
 )
+from .widgets import ReadOnlyOSMWidget
 
 admin.site.site_header = "Livelihoods Database Administration"
 admin.site.index_title = "Livelihoods Database"
@@ -187,14 +195,28 @@ class LivelihoodZoneBaselineCorrectionInlineAdmin(admin.StackedInline):
 
 class GISModelAdminReadOnly(GISModelAdmin):
     """
-    A GISModelAdmin where the geometry field is read-only
+    A GISModelAdmin where the geometry field is read-only.
+
+    The geometry form field is disabled, so Django keeps the stored value, and the widget does
+    not post the geometry, so saving the form is not limited by the size of the geometry.
     """
 
+    gis_widget = ReadOnlyOSMWidget
     # disabled set to True removes the "Delete all Features"
     gis_widget_kwargs = {"attrs": {"map_width": 1000, "modifiable": False, "disabled": True}}
 
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        """
+        Disable geometry form fields so their stored values are kept on save.
+        """
+        formfield = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if isinstance(db_field, GeometryField) and formfield is not None:
+            formfield.disabled = True
+        return formfield
+
 
 class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
+    form = LivelihoodZoneBaselineForm
     fieldsets = [
         (
             None,
@@ -227,6 +249,9 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
                 "classes": ["collapse", "extrapretty"],
                 "fields": [
                     "geography",
+                    "geography_geojson_file",
+                    "geography_geojson",
+                    "remove_geography",
                     "bss_content_hash",
                     "bss_uploaded_datetime",
                     "bss_size",
@@ -346,18 +371,59 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
     def poor_survival_non_food_expenditure(self, instance):
         return instance.poor_survival_non_food_expenditure
 
+    def get_urls(self):
+        """
+        Add a URL that returns a baseline's geography as GeoJSON, for the GeoJSON editor and downloads.
+        """
+        info = self.opts.app_label, self.opts.model_name
+        return [
+            path(
+                "<path:object_id>/geography.geojson",
+                self.admin_site.admin_view(self.geography_geojson_view),
+                name="%s_%s_geography" % info,
+            ),
+            *super().get_urls(),
+        ]
+
+    def geography_geojson_view(self, request, object_id):
+        """
+        Return the baseline's geography as a GeoJSON FeatureCollection in EPSG:4326.
+        """
+        obj = self.model._default_manager.select_related("livelihood_zone").filter(pk=unquote(object_id)).first()
+        if obj is None or not obj.geography:
+            raise Http404(_("This baseline does not have a geography."))
+        if not self.has_view_or_change_permission(request, obj):
+            raise PermissionDenied
+        properties = {
+            "livelihood_zone": obj.livelihood_zone_id,
+            "name": obj.name,
+            "reference_year_start_date": obj.reference_year_start_date.isoformat(),
+            "reference_year_end_date": obj.reference_year_end_date.isoformat(),
+        }
+        # Build the document around the geometry's own JSON, to avoid parsing large geometries
+        geography = obj.geography if obj.geography.srid == 4326 else obj.geography.transform(4326, clone=True)
+        content = (
+            '{"type": "FeatureCollection", "features": [{"type": "Feature", '
+            f'"properties": {json.dumps(properties)}, "geometry": {geography.json}}}]}}'
+        )
+        response = HttpResponse(content, content_type="application/geo+json")
+        if request.GET.get("download"):
+            filename = f"{obj.livelihood_zone_id}_{obj.reference_year_end_date.isoformat()}.geojson"
+            response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response
+
     def get_fieldsets(self, request, obj=None):
-        fieldsets = super().get_fieldsets(request, obj=obj)
-        if obj and obj.geography:
-            # Check if 'geography' field has a value
-            return fieldsets
-        else:
-            # Find the "Additional" fieldset and remove the "geography" field
+        """
+        Only show the geography map and the remove option when the baseline has a geography.
+        """
+        fieldsets = deepcopy(super().get_fieldsets(request, obj=obj))
+        if not (obj and obj.geography):
+            hidden_fields = {"geography", "remove_geography"}
             for fieldset in fieldsets:
                 if fieldset[0] == "Additional":
-                    fieldset[1]["fields"] = [field for field in fieldset[1]["fields"] if field != "geography"]
+                    fieldset[1]["fields"] = [field for field in fieldset[1]["fields"] if field not in hidden_fields]
                     break
-            return fieldsets
+        return fieldsets
 
 
 class CommunityAdmin(GISModelAdminReadOnly):
