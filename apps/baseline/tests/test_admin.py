@@ -471,6 +471,32 @@ class ParseGeoJSONMultiPolygonTestCase(SimpleTestCase):
         with self.assertRaisesMessage(ValidationError, "not valid"):
             parse_geojson_multipolygon(json.dumps(bowtie))
 
+    def test_malformed_geojson_structure_is_rejected(self):
+        """
+        Valid JSON that is not valid GeoJSON must raise a ValidationError, not an unhandled exception.
+        """
+        malformed = {
+            "null feature": {"type": "FeatureCollection", "features": [None]},
+            "features not an array": {"type": "FeatureCollection", "features": 5},
+            "crs not an object": {**square_geojson_geometry(30, 10), "crs": "EPSG:4326"},
+            "crs properties not an object": {**square_geojson_geometry(30, 10), "crs": {"properties": "x"}},
+            "geometry without coordinates": {"type": "Feature", "geometry": {"type": "Polygon"}},
+            "geometry not an object": {"type": "Feature", "geometry": 5},
+        }
+        for description, geojson in malformed.items():
+            with self.subTest(description), self.assertRaises(ValidationError):
+                parse_geojson_multipolygon(json.dumps(geojson))
+
+    def test_unknown_crs_is_rejected(self):
+        geojson = {
+            "type": "Feature",
+            "crs": {"type": "name", "properties": {"name": "EPSG:999999"}},
+            "geometry": square_geojson_geometry(30, 10),
+        }
+        # GDAL logs the failed CRS lookup before Django raises the exception
+        with self.assertLogs("django.contrib.gis", "ERROR"), self.assertRaisesMessage(ValidationError, "EPSG:999999"):
+            parse_geojson_multipolygon(json.dumps(geojson))
+
 
 class LivelihoodZoneBaselineGeoJSONAdminTestCase(TestCase):
     """

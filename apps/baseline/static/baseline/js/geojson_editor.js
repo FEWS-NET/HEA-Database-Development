@@ -42,13 +42,24 @@
       return [];
     }
     if (geojson.type === "FeatureCollection") {
-      return (geojson.features || []).map(function (f) { return f && f.geometry; }).filter(Boolean);
+      if (!Array.isArray(geojson.features)) {
+        throw new Error('FeatureCollection must have a "features" array');
+      }
+      return geojson.features.map(function (f) {
+        if (!f || typeof f !== "object") {
+          throw new Error("each feature must be an object");
+        }
+        return f.geometry;
+      }).filter(Boolean);
     }
     if (geojson.type === "Feature") {
       return geojson.geometry ? [geojson.geometry] : [];
     }
     if (geojson.type === "GeometryCollection") {
-      return geojson.geometries || [];
+      if (!Array.isArray(geojson.geometries)) {
+        throw new Error('GeometryCollection must have a "geometries" array');
+      }
+      return geojson.geometries;
     }
     return [geojson];
   }
@@ -58,6 +69,9 @@
     var types = {};
     var polygons = 0;
     geometries.forEach(function (g) {
+      if (!g || typeof g !== "object" || typeof g.type !== "string") {
+        throw new Error('each geometry must be an object with a "type"');
+      }
       types[g.type] = (types[g.type] || 0) + 1;
       if (g.type === "Polygon") {
         polygons += 1;
@@ -66,7 +80,7 @@
       }
     });
     var invalidTypes = Object.keys(types).filter(function (t) { return POLYGON_TYPES.indexOf(t) === -1; });
-    var features = geojson.type === "FeatureCollection" ? (geojson.features || []).length : null;
+    var features = geojson.type === "FeatureCollection" ? geojson.features.length : null;
     return { geometries: geometries, types: types, polygons: polygons, invalidTypes: invalidTypes, features: features };
   }
 
@@ -178,7 +192,17 @@
       this.hidePreview();
       return;
     }
-    var info = describe(result.geojson);
+    var info;
+    try {
+      if (!result.geojson || typeof result.geojson !== "object" || Array.isArray(result.geojson)) {
+        throw new Error("GeoJSON must be a JSON object");
+      }
+      info = describe(result.geojson);
+    } catch (e) {
+      this.setStatus("Invalid GeoJSON structure: " + e.message, "error");
+      this.hidePreview();
+      return;
+    }
     var size = formatBytes(byteLength(result.text));
     var parts = [result.geojson.type || "Unknown type"];
     if (info.features !== null) {

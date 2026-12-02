@@ -4,6 +4,7 @@ import re
 from dal import autocomplete
 from django import forms
 from django.conf import settings
+from django.contrib.gis.gdal import GDALException
 from django.contrib.gis.geos import (
     GeometryCollection,
     GEOSException,
@@ -227,9 +228,15 @@ def get_geojson_srid(geojson: dict) -> int:
     returned by FDW, may declare a named CRS such as ``EPSG:4326``,
     ``urn:ogc:def:crs:EPSG::32637`` or ``urn:ogc:def:crs:OGC:1.3:CRS84``.
     """
-    crs_name = ((geojson.get("crs") or {}).get("properties") or {}).get("name")
-    if not crs_name:
+    crs = geojson.get("crs")
+    if crs is None:
         return GEOJSON_DEFAULT_SRID
+    properties = crs.get("properties") if isinstance(crs, dict) else None
+    crs_name = properties.get("name") if isinstance(properties, dict) else None
+    if not isinstance(crs_name, str):
+        raise ValidationError(
+            _('GeoJSON "crs" must be a named CRS, such as {"type": "name", "properties": {"name": "EPSG:4326"}}.')
+        )
     if crs_name.upper().endswith("CRS84"):
         return GEOJSON_DEFAULT_SRID
     match = re.search(r"(\d+)$", crs_name)
@@ -238,22 +245,55 @@ def get_geojson_srid(geojson: dict) -> int:
     return int(match.group(1))
 
 
+def validate_geojson_geometry(geometry: object) -> dict:
+    """
+    Check that a GeoJSON geometry object has the members needed to build a geometry, and return it.
+
+    This turns structural problems into a ValidationError before GDAL sees them, because GDAL
+    raises a GDALException and logs an error for each malformed geometry.
+    """
+    if not isinstance(geometry, dict) or not isinstance(geometry.get("type"), str):
+        raise ValidationError(_('Each GeoJSON geometry must be an object with a "type".'))
+    member = "geometries" if geometry["type"] == "GeometryCollection" else "coordinates"
+    if not isinstance(geometry.get(member), list):
+        raise ValidationError(
+            _('GeoJSON %(type)s geometry must have a "%(member)s" array.'),
+            params={"type": geometry["type"], "member": member},
+        )
+    if member == "geometries":
+        for child in geometry["geometries"]:
+            validate_geojson_geometry(child)
+    return geometry
+
+
 def get_geojson_geometries(geojson: dict) -> list[dict]:
     """
     Return the geometry objects contained in a GeoJSON FeatureCollection, Feature or Geometry.
-    Features with a null geometry are skipped.
+
+    Features with a null geometry are skipped. A ValidationError is raised if the structure is not
+    valid GeoJSON, for example if ``features`` is not an array of Feature objects.
     """
     geojson_type = geojson.get("type")
     if geojson_type == "FeatureCollection":
-        return [feature["geometry"] for feature in geojson.get("features") or [] if feature.get("geometry")]
-    if geojson_type == "Feature":
-        return [geojson["geometry"]] if geojson.get("geometry") else []
-    if geojson_type in {"Polygon", "MultiPolygon", "GeometryCollection"}:
-        return [geojson]
-    raise ValidationError(
-        _("GeoJSON must be a FeatureCollection, Feature, Polygon or MultiPolygon, not %(type)s."),
-        params={"type": geojson_type},
-    )
+        features = geojson.get("features")
+        if not isinstance(features, list):
+            raise ValidationError(_('GeoJSON FeatureCollection must have a "features" array.'))
+    elif geojson_type == "Feature":
+        features = [geojson]
+    elif geojson_type in {"Polygon", "MultiPolygon", "GeometryCollection"}:
+        return [validate_geojson_geometry(geojson)]
+    else:
+        raise ValidationError(
+            _("GeoJSON must be a FeatureCollection, Feature, Polygon or MultiPolygon, not %(type)s."),
+            params={"type": geojson_type},
+        )
+    geometries = []
+    for feature in features:
+        if not isinstance(feature, dict):
+            raise ValidationError(_("Each GeoJSON feature must be an object."))
+        if feature.get("geometry") is not None:
+            geometries.append(validate_geojson_geometry(feature["geometry"]))
+    return geometries
 
 
 def parse_geojson_multipolygon(geojson_text: str) -> MultiPolygon:
@@ -290,7 +330,7 @@ def parse_geojson_multipolygon(geojson_text: str) -> MultiPolygon:
                         params={"type": part.geom_type},
                     )
                 polygons.append(part)
-    except (GEOSException, ValueError, TypeError) as e:
+    except (GEOSException, GDALException, ValueError, TypeError) as e:
         raise ValidationError(_("Invalid GeoJSON geometry: %(error)s"), params={"error": e}) from e
 
     try:
@@ -301,10 +341,17 @@ def parse_geojson_multipolygon(geojson_text: str) -> MultiPolygon:
         if geometry.hasz:
             # WKBWriter writes 2D output by default, which drops the Z coordinates
             geometry = GEOSGeometry(WKBWriter().write(geometry), srid=srid)
-        if srid != GEOJSON_DEFAULT_SRID:
-            geometry.transform(GEOJSON_DEFAULT_SRID)
-    except GEOSException as e:
+    except (GEOSException, GDALException) as e:
         raise ValidationError(_("Invalid GeoJSON geometry: %(error)s"), params={"error": e}) from e
+
+    if srid != GEOJSON_DEFAULT_SRID:
+        try:
+            geometry.transform(GEOJSON_DEFAULT_SRID)
+        except (GEOSException, GDALException) as e:
+            raise ValidationError(
+                _("Could not transform the GeoJSON from EPSG:%(srid)s to EPSG:4326. Check the CRS is correct."),
+                params={"srid": srid},
+            ) from e
 
     if isinstance(geometry, Polygon):
         geometry = MultiPolygon(geometry, srid=geometry.srid)
