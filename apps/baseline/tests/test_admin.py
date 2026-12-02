@@ -462,6 +462,25 @@ class ParseGeoJSONMultiPolygonTestCase(SimpleTestCase):
         self.assertAlmostEqual(min_y, 10, places=3)
         self.assertAlmostEqual(max_x, 31, places=3)
 
+    def test_nested_crs_overrides_inherited_crs(self):
+        """
+        A CRS declared on a feature's geometry is used instead of the default EPSG:4326.
+        """
+        geometry = square_geojson_geometry(3339584.72, 1118889.97, 111319.49)
+        geometry["crs"] = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": geometry},
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(40, 10)},
+            ],
+        }
+        geometry = parse_geojson_multipolygon(json.dumps(geojson))
+        min_x, min_y, max_x, max_y = geometry.extent
+        self.assertAlmostEqual(min_x, 30, places=3)
+        self.assertAlmostEqual(min_y, 10, places=3)
+        self.assertAlmostEqual(max_x, 41, places=3)
+
     def test_non_polygon_geometry_is_rejected(self):
         with self.assertRaisesMessage(ValidationError, "Point"):
             parse_geojson_multipolygon(json.dumps({"type": "Point", "coordinates": [30, 10]}))
@@ -482,6 +501,7 @@ class ParseGeoJSONMultiPolygonTestCase(SimpleTestCase):
             "crs properties not an object": {**square_geojson_geometry(30, 10), "crs": {"properties": "x"}},
             "geometry without coordinates": {"type": "Feature", "geometry": {"type": "Polygon"}},
             "geometry not an object": {"type": "Feature", "geometry": 5},
+            "empty MultiPolygon": {"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": []}},
         }
         for description, geojson in malformed.items():
             with self.subTest(description), self.assertRaises(ValidationError):

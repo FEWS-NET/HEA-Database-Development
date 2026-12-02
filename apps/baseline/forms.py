@@ -220,17 +220,19 @@ class CommunityForm(forms.ModelForm):
 GEOJSON_DEFAULT_SRID = 4326
 
 
-def get_geojson_srid(geojson: dict) -> int:
+def get_geojson_srid(geojson: dict, default_srid: int = GEOJSON_DEFAULT_SRID) -> int:
     """
-    Return the SRID declared by a GeoJSON object's legacy ``crs`` member.
+    Return the SRID declared by a GeoJSON object's legacy ``crs`` member, or ``default_srid``.
 
     RFC 7946 GeoJSON is always WGS 84 (EPSG:4326), but older files, including those
     returned by FDW, may declare a named CRS such as ``EPSG:4326``,
-    ``urn:ogc:def:crs:EPSG::32637`` or ``urn:ogc:def:crs:OGC:1.3:CRS84``.
+    ``urn:ogc:def:crs:EPSG::32637`` or ``urn:ogc:def:crs:OGC:1.3:CRS84``. A CRS declared on a
+    Feature or Geometry overrides the CRS it would otherwise inherit, so callers pass the
+    enclosing object's SRID as ``default_srid``.
     """
     crs = geojson.get("crs")
     if crs is None:
-        return GEOJSON_DEFAULT_SRID
+        return default_srid
     properties = crs.get("properties") if isinstance(crs, dict) else None
     crs_name = properties.get("name") if isinstance(properties, dict) else None
     if not isinstance(crs_name, str):
@@ -263,17 +265,22 @@ def validate_geojson_geometry(geometry: object) -> dict:
     if member == "geometries":
         for child in geometry["geometries"]:
             validate_geojson_geometry(child)
+            if isinstance(child, dict) and "crs" in child:
+                raise ValidationError(_('GeoJSON GeometryCollection members must not declare their own "crs".'))
     return geometry
 
 
-def get_geojson_geometries(geojson: dict) -> list[dict]:
+def get_geojson_geometries(geojson: dict) -> list[tuple[dict, int]]:
     """
-    Return the geometry objects contained in a GeoJSON FeatureCollection, Feature or Geometry.
+    Return the geometry objects in a GeoJSON FeatureCollection, Feature or Geometry, with their SRIDs.
 
-    Features with a null geometry are skipped. A ValidationError is raised if the structure is not
-    valid GeoJSON, for example if ``features`` is not an array of Feature objects.
+    Each geometry's SRID comes from the innermost ``crs`` declaration: the geometry's own, then its
+    Feature's, then the top-level object's, defaulting to EPSG:4326. Features with a null geometry
+    are skipped. A ValidationError is raised if the structure is not valid GeoJSON, for example if
+    ``features`` is not an array of Feature objects.
     """
     geojson_type = geojson.get("type")
+    srid = get_geojson_srid(geojson)
     if geojson_type == "FeatureCollection":
         features = geojson.get("features")
         if not isinstance(features, list):
@@ -281,7 +288,7 @@ def get_geojson_geometries(geojson: dict) -> list[dict]:
     elif geojson_type == "Feature":
         features = [geojson]
     elif geojson_type in {"Polygon", "MultiPolygon", "GeometryCollection"}:
-        return [validate_geojson_geometry(geojson)]
+        return [(validate_geojson_geometry(geojson), srid)]
     else:
         raise ValidationError(
             _("GeoJSON must be a FeatureCollection, Feature, Polygon or MultiPolygon, not %(type)s."),
@@ -292,7 +299,9 @@ def get_geojson_geometries(geojson: dict) -> list[dict]:
         if not isinstance(feature, dict):
             raise ValidationError(_("Each GeoJSON feature must be an object."))
         if feature.get("geometry") is not None:
-            geometries.append(validate_geojson_geometry(feature["geometry"]))
+            geometry = validate_geojson_geometry(feature["geometry"])
+            feature_srid = srid if feature is geojson else get_geojson_srid(feature, srid)
+            geometries.append((geometry, get_geojson_srid(geometry, feature_srid)))
     return geometries
 
 
@@ -311,47 +320,51 @@ def parse_geojson_multipolygon(geojson_text: str) -> MultiPolygon:
     if not isinstance(geojson, dict):
         raise ValidationError(_("GeoJSON must be a JSON object."))
 
-    srid = get_geojson_srid(geojson)
     geometry_dicts = get_geojson_geometries(geojson)
     if not geometry_dicts:
         raise ValidationError(_("GeoJSON does not contain any geometry."))
 
     polygons = []
-    try:
-        for geometry_dict in geometry_dicts:
+    for geometry_dict, srid in geometry_dicts:
+        try:
             # GEOS assumes GeoJSON is EPSG:4326, so set the declared SRID after parsing
             geometry = GEOSGeometry(json.dumps(geometry_dict))
             geometry.srid = srid
-            parts = geometry if isinstance(geometry, (GeometryCollection, MultiPolygon)) else [geometry]
-            for part in parts:
-                if not isinstance(part, Polygon):
-                    raise ValidationError(
-                        _("GeoJSON must only contain Polygon or MultiPolygon geometries, not %(type)s."),
-                        params={"type": part.geom_type},
-                    )
+            if geometry.hasz:
+                # WKBWriter writes 2D output by default, which drops the Z coordinates
+                geometry = GEOSGeometry(WKBWriter().write(geometry), srid=srid)
+        except (GEOSException, GDALException, ValueError, TypeError) as e:
+            raise ValidationError(_("Invalid GeoJSON geometry: %(error)s"), params={"error": e}) from e
+        if srid != GEOJSON_DEFAULT_SRID:
+            # Convert each geometry separately, because features may declare different CRSs
+            try:
+                geometry.transform(GEOJSON_DEFAULT_SRID)
+            except (GEOSException, GDALException) as e:
+                raise ValidationError(
+                    _("Could not transform the GeoJSON from EPSG:%(srid)s to EPSG:4326. Check the CRS is correct."),
+                    params={"srid": srid},
+                ) from e
+        parts = geometry if isinstance(geometry, (GeometryCollection, MultiPolygon)) else [geometry]
+        for part in parts:
+            if not isinstance(part, Polygon):
+                raise ValidationError(
+                    _("GeoJSON must only contain Polygon or MultiPolygon geometries, not %(type)s."),
+                    params={"type": part.geom_type},
+                )
+            if not part.empty:
                 polygons.append(part)
-    except (GEOSException, GDALException, ValueError, TypeError) as e:
-        raise ValidationError(_("Invalid GeoJSON geometry: %(error)s"), params={"error": e}) from e
+
+    if not polygons:
+        # Saving an empty geometry would silently erase the existing boundary
+        raise ValidationError(_("GeoJSON does not contain any polygon coordinates."))
 
     try:
-        geometry = MultiPolygon(polygons, srid=srid)
+        geometry = MultiPolygon(polygons, srid=GEOJSON_DEFAULT_SRID)
         if len(polygons) > 1 and len(geometry_dicts) > 1:
             # Separate features may overlap or share edges, so dissolve them into one valid shape.
             geometry = geometry.unary_union
-        if geometry.hasz:
-            # WKBWriter writes 2D output by default, which drops the Z coordinates
-            geometry = GEOSGeometry(WKBWriter().write(geometry), srid=srid)
     except (GEOSException, GDALException) as e:
         raise ValidationError(_("Invalid GeoJSON geometry: %(error)s"), params={"error": e}) from e
-
-    if srid != GEOJSON_DEFAULT_SRID:
-        try:
-            geometry.transform(GEOJSON_DEFAULT_SRID)
-        except (GEOSException, GDALException) as e:
-            raise ValidationError(
-                _("Could not transform the GeoJSON from EPSG:%(srid)s to EPSG:4326. Check the CRS is correct."),
-                params={"srid": srid},
-            ) from e
 
     if isinstance(geometry, Polygon):
         geometry = MultiPolygon(geometry, srid=geometry.srid)
@@ -360,6 +373,8 @@ def parse_geojson_multipolygon(geojson_text: str) -> MultiPolygon:
             _("GeoJSON polygons could not be combined into a MultiPolygon (got %(type)s)."),
             params={"type": geometry.geom_type},
         )
+    if geometry.empty:
+        raise ValidationError(_("GeoJSON does not contain any polygon coordinates."))
     # Use valid_reason rather than valid, because valid also logs a GEOS_NOTICE warning
     valid_reason = geometry.valid_reason
     if valid_reason != "Valid Geometry":
