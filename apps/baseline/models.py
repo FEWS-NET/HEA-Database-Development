@@ -655,17 +655,17 @@ class LivelihoodZoneBaseline(common_models.Model):
     def annual_kcals_cost(self):
         return self._annual_kcals_cost
 
-    @property
-    def display_geography(self):
+    @classmethod
+    def from_db(cls, db, field_names, values):
         """
-        Return the geography to draw on a map: the simplified geography if it has been populated, otherwise the full one.
+        Load an instance and remember the geography it was loaded with.
 
-        The simplified geography is missing for a baseline whose geography was loaded after the last run of the
-        simplify_geographies management command.
+        `save()` compares against this to detect a changed geography. It is unset when the geography was deferred.
         """
-        if self.simplified_geography is not None:
-            return self.simplified_geography
-        return self.geography
+        instance = super().from_db(db, field_names, values)
+        if "geography" in instance.__dict__:
+            instance._loaded_geography = instance.geography
+        return instance
 
     def calculate_fields(self):
         self._annual_kcals_cost = self._get_annual_kcals_cost()
@@ -681,7 +681,24 @@ class LivelihoodZoneBaseline(common_models.Model):
         update_fields = kwargs.get("update_fields")
         if update_fields is not None:
             kwargs["update_fields"] = set(update_fields) | {"_annual_kcals_cost"}
+
+        # The simplified geography is derived from the geography, so clear it when the geography changes, otherwise
+        # the GeoJSON API keeps serving the old boundary. The API then serves the full geography until the
+        # simplify_geographies command runs again. A geography that was assigned without being loaded first is
+        # treated as changed.
+        if (
+            not self._state.adding
+            and "geography" in self.__dict__
+            and (update_fields is None or "geography" in update_fields)
+            and self.geography != getattr(self, "_loaded_geography", object())
+        ):
+            self.simplified_geography = None
+            if update_fields is not None:
+                kwargs["update_fields"] |= {"simplified_geography"}
+
         super().save(*args, **kwargs)
+        if "geography" in self.__dict__:
+            self._loaded_geography = self.geography
         self.clear_threshold_cache()
 
     def clear_threshold_cache(self):

@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from django.contrib.auth.models import User
 from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.core.cache import cache
+from django.db import connection
 from django.db.models import (
     Case,
     ExpressionWrapper,
@@ -23,6 +24,7 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce
+from django.test.utils import CaptureQueriesContext
 from django.urls import NoReverseMatch, reverse
 from django.utils.http import http_date
 from django.utils.timezone import now
@@ -529,12 +531,18 @@ class LivelihoodZoneBaselineViewSetTestCase(APITestCase):
             geography=full, simplified_geography=simplified
         )
         LivelihoodZoneBaseline.objects.filter(pk=self.data[1].pk).update(geography=full)
-        response = self.client.get(self.url, {"format": "geojson"})
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(self.url, {"format": "geojson"})
         self.assertEqual(response.status_code, 200)
         geometries = {feature["id"]: feature["geometry"] for feature in response.json()["features"]}
         self.assertEqual(geometries[self.data[0].pk]["coordinates"], [[[[0, 0], [2.12346, 0], [2, 2], [0, 0]]]])
         self.assertEqual(geometries[self.data[1].pk]["coordinates"], [[[[0, 0], [1.12346, 0], [1, 1], [0, 0]]]])
         self.assertIsNone(geometries[self.data[2].pk])
+
+        # The fallback is loaded in the same query, so another unsimplified baseline doesn't add a query
+        LivelihoodZoneBaseline.objects.filter(pk=self.data[2].pk).update(geography=full)
+        with self.assertNumQueries(len(queries)):
+            self.client.get(self.url, {"format": "geojson"})
 
     def test_filter_by_country(self):
         country = CountryFactory(

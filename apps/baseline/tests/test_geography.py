@@ -77,3 +77,15 @@ class SimplifyGeographiesTestCase(TestCase):
         modified = LivelihoodZoneBaseline.objects.get(pk=self.west.pk).modified
         self.assertEqual(simplify_livelihood_zone_baseline_geographies().updated, 0)
         self.assertEqual(LivelihoodZoneBaseline.objects.get(pk=self.west.pk).modified, modified)
+
+    def test_changed_geography_clears_simplified(self):
+        """
+        Saving a new geography clears the stale simplified copy, while saving other changes keeps it.
+        """
+        simplify_livelihood_zone_baseline_geographies()
+        baseline = LivelihoodZoneBaseline.objects.get(pk=self.west.pk)
+        baseline.save()
+        self.assertIsNotNone(self.simplified(self.west))
+        baseline.geography = zigzag_rectangle(0, 0.5)
+        baseline.save(update_fields=["geography"])
+        self.assertIsNone(self.simplified(self.west))

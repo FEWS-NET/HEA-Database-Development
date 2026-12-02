@@ -126,7 +126,8 @@ class LivelihoodZoneBaselineSerializer(serializers.ModelSerializer):
 
 
 class LivelihoodZoneBaselineGeoSerializer(GeoFeatureModelSerializer):
-    # Serve the simplified geography for display, rounded to 5 decimal places (~1 m),
+    # Serve the simplified geography for display, falling back to the full geography (the `display_geography`
+    # annotation from LivelihoodZoneBaselineViewSet.get_queryset), rounded to 5 decimal places (~1 m), which
     # roughly halves the size of the response.
     geography = GeometryField(source="display_geography", precision=5, read_only=True)
     annual_kcals_cost = serializers.FloatField(read_only=True)

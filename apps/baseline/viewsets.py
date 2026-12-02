@@ -338,13 +338,13 @@ class LivelihoodZoneBaselineViewSet(BaseModelViewSet):
         """
         Avoid loading the large geography columns that the response does not use.
 
-        GeoJSON serves the simplified geography, and only falls back to the full geography (loaded on demand) for a
-        baseline that has not been simplified yet. The other formats do not include a geography at all.
+        GeoJSON serves the simplified geography, falling back to the full geography in the same query for a baseline
+        that has not been simplified yet. The other formats do not include a geography at all.
         """
-        queryset = super().get_queryset()
+        queryset = super().get_queryset().defer("geography", "simplified_geography")
         if self.get_serializer_class() is LivelihoodZoneBaselineGeoSerializer:
-            return queryset.defer("geography")
-        return queryset.defer("geography", "simplified_geography")
+            queryset = queryset.annotate(display_geography=Coalesce("simplified_geography", "geography"))
+        return queryset
 
     @method_decorator(cache_page(60 * 60 * 24))  # Cache on server for 24 hours - must be above condition per RFC 9110
     @method_decorator(condition(etag_func=get_baseline_etag, last_modified_func=get_baseline_last_modified))
