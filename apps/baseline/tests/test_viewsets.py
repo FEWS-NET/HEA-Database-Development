@@ -2974,6 +2974,30 @@ class LivelihoodActivityViewSetTestCase(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json()), 0)
 
+    def test_search_by_zone_code_prefix(self):
+        zone_code = self.data[0].livelihood_zone_baseline.livelihood_zone.code
+        # Zones whose code or alternate code starts with the term match, e.g. ML02 and ML02-TAR.
+        code_prefix_activity = LivelihoodActivityFactory(
+            livelihood_zone_baseline__livelihood_zone__code=f"{zone_code}-TAR"
+        )
+        alternate_code_prefix_zone = self.data[1].livelihood_zone_baseline.livelihood_zone
+        alternate_code_prefix_zone.alternate_code = f"{zone_code.lower()} alt"
+        alternate_code_prefix_zone.save()
+        # A zone that only contains the term elsewhere in its alternate code does not.
+        non_prefix_zone = self.data[2].livelihood_zone_baseline.livelihood_zone
+        non_prefix_zone.alternate_code = f"OLD-{zone_code}"
+        non_prefix_zone.save()
+        self.client.force_login(self.user)
+        response = self.client.get(self.url, {"search": zone_code})
+        self.assertEqual(response.status_code, 200)
+        self.assertCountEqual(
+            [row["id"] for row in response.json()], [self.data[0].id, self.data[1].id, code_prefix_activity.id]
+        )
+        # Terms shorter than 4 characters don't restrict the zones.
+        response = self.client.get(self.url, {"search": zone_code[:3]})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.data[2].id, [row["id"] for row in response.json()])
+
     def test_json(self):
         self.client.force_login(self.user)
         response = self.client.get(self.url, {"format": "json"})
