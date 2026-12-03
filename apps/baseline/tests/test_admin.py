@@ -6,7 +6,6 @@ from bs4 import BeautifulSoup
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
 from django.contrib.gis.geos import MultiPolygon, Polygon
-from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase
@@ -33,7 +32,6 @@ from baseline.admin import (
     WealthGroupAdmin,
     WealthGroupCharacteristicValueAdmin,
 )
-from baseline.forms import parse_geojson_multipolygon
 from baseline.models import (
     CommunityCropProduction,
     CommunityLivestock,
@@ -67,7 +65,6 @@ from baseline.tests.factories import (
     WealthGroupCharacteristicValueFactory,
     WealthGroupFactory,
 )
-from baseline.widgets import GeoJSONEditorWidget
 from common.tests.factories import (
     ClassifiedProductFactory,
     CurrencyFactory,
@@ -430,94 +427,6 @@ def square_geojson_geometry(x: float, y: float, size: float = 1.0) -> dict:
     }
 
 
-class ParseGeoJSONMultiPolygonTestCase(SimpleTestCase):
-    """
-    Tests for converting admin-supplied GeoJSON into a LivelihoodZoneBaseline geography.
-    """
-
-    def test_feature_collection_is_merged_into_multipolygon(self):
-        geojson = {
-            "type": "FeatureCollection",
-            "features": [
-                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)},
-                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(35, 10)},
-            ],
-        }
-        geometry = parse_geojson_multipolygon(json.dumps(geojson))
-        self.assertIsInstance(geometry, MultiPolygon)
-        self.assertEqual(geometry.srid, 4326)
-        self.assertEqual(geometry.num_geom, 2)
-
-    def test_legacy_crs_is_transformed_to_wgs84(self):
-        geojson = {
-            "type": "Feature",
-            "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::3857"}},
-            "properties": {},
-            "geometry": square_geojson_geometry(3339584.72, 1118889.97, 111319.49),
-        }
-        geometry = parse_geojson_multipolygon(json.dumps(geojson))
-        self.assertEqual(geometry.srid, 4326)
-        min_x, min_y, max_x, max_y = geometry.extent
-        self.assertAlmostEqual(min_x, 30, places=3)
-        self.assertAlmostEqual(min_y, 10, places=3)
-        self.assertAlmostEqual(max_x, 31, places=3)
-
-    def test_nested_crs_overrides_inherited_crs(self):
-        """
-        A CRS declared on a feature's geometry is used instead of the default EPSG:4326.
-        """
-        geometry = square_geojson_geometry(3339584.72, 1118889.97, 111319.49)
-        geometry["crs"] = {"type": "name", "properties": {"name": "EPSG:3857"}}
-        geojson = {
-            "type": "FeatureCollection",
-            "features": [
-                {"type": "Feature", "properties": {}, "geometry": geometry},
-                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(40, 10)},
-            ],
-        }
-        geometry = parse_geojson_multipolygon(json.dumps(geojson))
-        min_x, min_y, max_x, max_y = geometry.extent
-        self.assertAlmostEqual(min_x, 30, places=3)
-        self.assertAlmostEqual(min_y, 10, places=3)
-        self.assertAlmostEqual(max_x, 41, places=3)
-
-    def test_non_polygon_geometry_is_rejected(self):
-        with self.assertRaisesMessage(ValidationError, "Point"):
-            parse_geojson_multipolygon(json.dumps({"type": "Point", "coordinates": [30, 10]}))
-
-    def test_invalid_geometry_is_rejected(self):
-        bowtie = {"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]]}
-        with self.assertRaisesMessage(ValidationError, "not valid"):
-            parse_geojson_multipolygon(json.dumps(bowtie))
-
-    def test_malformed_geojson_structure_is_rejected(self):
-        """
-        Valid JSON that is not valid GeoJSON must raise a ValidationError, not an unhandled exception.
-        """
-        malformed = {
-            "null feature": {"type": "FeatureCollection", "features": [None]},
-            "features not an array": {"type": "FeatureCollection", "features": 5},
-            "crs not an object": {**square_geojson_geometry(30, 10), "crs": "EPSG:4326"},
-            "crs properties not an object": {**square_geojson_geometry(30, 10), "crs": {"properties": "x"}},
-            "geometry without coordinates": {"type": "Feature", "geometry": {"type": "Polygon"}},
-            "geometry not an object": {"type": "Feature", "geometry": 5},
-            "empty MultiPolygon": {"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": []}},
-        }
-        for description, geojson in malformed.items():
-            with self.subTest(description), self.assertRaises(ValidationError):
-                parse_geojson_multipolygon(json.dumps(geojson))
-
-    def test_unknown_crs_is_rejected(self):
-        geojson = {
-            "type": "Feature",
-            "crs": {"type": "name", "properties": {"name": "EPSG:999999"}},
-            "geometry": square_geojson_geometry(30, 10),
-        }
-        # GDAL logs the failed CRS lookup before Django raises the exception
-        with self.assertLogs("django.contrib.gis", "ERROR"), self.assertRaisesMessage(ValidationError, "EPSG:999999"):
-            parse_geojson_multipolygon(json.dumps(geojson))
-
-
 class LivelihoodZoneBaselineGeoJSONAdminTestCase(TestCase):
     """
     Tests for setting a LivelihoodZoneBaseline geography from GeoJSON in the admin.
@@ -578,80 +487,68 @@ class LivelihoodZoneBaselineGeoJSONAdminTestCase(TestCase):
         if response.status_code != 302:
             self.fail(f"Change form was not saved: {response.context['adminform'].form.errors.as_data()}")
 
+    def upload(self, baseline: LivelihoodZoneBaseline, geojson_text: str):
+        """
+        Post the admin change form for a baseline with a GeoJSON file upload.
+        """
+        geojson_file = SimpleUploadedFile("zone.geojson", geojson_text.encode(), content_type="application/geo+json")
+        return self.client.post(
+            self.change_url(baseline), self.change_form_data(baseline, geography_geojson_file=geojson_file)
+        )
+
     def test_upload_geojson_file_sets_geography(self):
         geojson = {
             "type": "FeatureCollection",
-            "features": [{"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)}],
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)},
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(35, 10)},
+            ],
         }
-        geojson_file = SimpleUploadedFile(
-            "zone.geojson", json.dumps(geojson).encode(), content_type="application/geo+json"
-        )
-        response = self.client.post(
-            self.change_url(self.baseline_without_geography),
-            self.change_form_data(self.baseline_without_geography, geography_geojson_file=geojson_file),
-        )
-        self.assert_saved(response)
+        self.assert_saved(self.upload(self.baseline_without_geography, json.dumps(geojson)))
         self.baseline_without_geography.refresh_from_db()
         self.assertIsInstance(self.baseline_without_geography.geography, MultiPolygon)
-        self.assertEqual(self.baseline_without_geography.geography.extent, (30.0, 10.0, 31.0, 11.0))
+        self.assertEqual(self.baseline_without_geography.geography.num_geom, 2)
+        self.assert_extent(self.baseline_without_geography, (30.0, 10.0, 36.0, 11.0))
 
-    def test_pasted_geojson_replaces_existing_geography(self):
-        response = self.client.post(
-            self.change_url(self.baseline_with_geography),
-            self.change_form_data(
-                self.baseline_with_geography,
-                geography_geojson=json.dumps(square_geojson_geometry(30, 10)),
-            ),
-        )
-        self.assert_saved(response)
-        self.assert_extent(self.baseline_with_geography, (30.0, 10.0, 31.0, 11.0))
+    def test_upload_in_other_crs_replaces_geography_in_wgs84(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::3857"}},
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": square_geojson_geometry(3339584.72, 1118889.97, 111319.49),
+                }
+            ],
+        }
+        self.assert_saved(self.upload(self.baseline_with_geography, json.dumps(geojson)))
+        self.baseline_with_geography.refresh_from_db()
+        min_x, min_y, max_x, max_y = self.baseline_with_geography.geography.extent
+        self.assertAlmostEqual(min_x, 30, places=3)
+        self.assertAlmostEqual(min_y, 10, places=3)
+        self.assertAlmostEqual(max_x, 31, places=3)
 
-    def test_save_without_geojson_keeps_existing_geography(self):
+    def test_invalid_upload_shows_error_and_keeps_geography(self):
+        invalid_uploads = {
+            "not polygons": json.dumps({"type": "Point", "coordinates": [30, 10]}),
+            # GDAL would otherwise open this as a file path
+            "not a JSON object": "/etc/hosts",
+        }
+        for description, geojson_text in invalid_uploads.items():
+            with self.subTest(description):
+                response = self.upload(self.baseline_with_geography, geojson_text)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("geography_geojson_file", response.context["adminform"].form.errors)
+                self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
+
+    def test_save_without_upload_keeps_existing_geography(self):
         response = self.client.post(
             self.change_url(self.baseline_with_geography),
             self.change_form_data(self.baseline_with_geography),
         )
         self.assert_saved(response)
         self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
-
-    def test_invalid_geojson_shows_error_and_keeps_geography(self):
-        response = self.client.post(
-            self.change_url(self.baseline_with_geography),
-            self.change_form_data(
-                self.baseline_with_geography,
-                geography_geojson=json.dumps({"type": "Point", "coordinates": [30, 10]}),
-            ),
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("geography_geojson", response.context["adminform"].form.errors)
-        self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
-
-    def test_geography_map_is_not_submitted(self):
-        response = self.client.get(self.change_url(self.baseline_with_geography))
-        soup = BeautifulSoup(response.content, "html.parser")
-        textarea = soup.select_one(".field-geography textarea")
-        self.assertIsNotNone(textarea)
-        self.assertFalse(textarea.get("name"))
-
-    def test_editor_text_submitted_as_file_sets_geography(self):
-        editor_file = SimpleUploadedFile(
-            GeoJSONEditorWidget.EDITOR_FILE_NAME, json.dumps(square_geojson_geometry(30, 10)).encode()
-        )
-        response = self.client.post(
-            self.change_url(self.baseline_with_geography),
-            self.change_form_data(self.baseline_with_geography, geography_geojson_file=editor_file),
-        )
-        self.assert_saved(response)
-        self.assert_extent(self.baseline_with_geography, (30.0, 10.0, 31.0, 11.0))
-
-    def test_remove_geography(self):
-        response = self.client.post(
-            self.change_url(self.baseline_with_geography),
-            self.change_form_data(self.baseline_with_geography, remove_geography="on"),
-        )
-        self.assert_saved(response)
-        self.baseline_with_geography.refresh_from_db()
-        self.assertIsNone(self.baseline_with_geography.geography)
 
 
 class LivelihoodStrategyAdminTestCase(TestCase):

@@ -1,15 +1,10 @@
-import json
 import re
 from copy import deepcopy
 
 from django import forms
 from django.contrib import admin
-from django.contrib.admin.utils import unquote
 from django.contrib.gis.admin import GISModelAdmin
 from django.contrib.gis.db.models import GeometryField
-from django.core.exceptions import PermissionDenied
-from django.http import Http404, HttpResponse
-from django.urls import path
 from django.utils.translation import gettext_lazy as _
 
 from common.fields import translation_fields
@@ -250,8 +245,6 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
                 "fields": [
                     "geography",
                     "geography_geojson_file",
-                    "geography_geojson",
-                    "remove_geography",
                     "bss_content_hash",
                     "bss_uploaded_datetime",
                     "bss_size",
@@ -371,57 +364,19 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
     def poor_survival_non_food_expenditure(self, instance):
         return instance.poor_survival_non_food_expenditure
 
-    def get_urls(self):
-        """
-        Add a URL that returns a baseline's geography as GeoJSON, for the GeoJSON editor and downloads.
-        """
-        info = self.opts.app_label, self.opts.model_name
-        return [
-            path(
-                "<path:object_id>/geography.geojson",
-                self.admin_site.admin_view(self.geography_geojson_view),
-                name="%s_%s_geography" % info,
-            ),
-            *super().get_urls(),
-        ]
-
-    def geography_geojson_view(self, request, object_id):
-        """
-        Return the baseline's geography as a GeoJSON FeatureCollection in EPSG:4326.
-        """
-        obj = self.model._default_manager.select_related("livelihood_zone").filter(pk=unquote(object_id)).first()
-        if obj is None or not obj.geography:
-            raise Http404(_("This baseline does not have a geography."))
-        if not self.has_view_or_change_permission(request, obj):
-            raise PermissionDenied
-        properties = {
-            "livelihood_zone": obj.livelihood_zone_id,
-            "name": obj.name,
-            "reference_year_start_date": obj.reference_year_start_date.isoformat(),
-            "reference_year_end_date": obj.reference_year_end_date.isoformat(),
-        }
-        # Build the document around the geometry's own JSON, to avoid parsing large geometries
-        geography = obj.geography if obj.geography.srid == 4326 else obj.geography.transform(4326, clone=True)
-        content = (
-            '{"type": "FeatureCollection", "features": [{"type": "Feature", '
-            f'"properties": {json.dumps(properties)}, "geometry": {geography.json}}}]}}'
-        )
-        response = HttpResponse(content, content_type="application/geo+json")
-        if request.GET.get("download"):
-            filename = f"{obj.livelihood_zone_id}_{obj.reference_year_end_date.isoformat()}.geojson"
-            response["Content-Disposition"] = f'attachment; filename="{filename}"'
-        return response
-
     def get_fieldsets(self, request, obj=None):
         """
-        Only show the geography map and the remove option when the baseline has a geography.
+        Only show the geography map when the baseline has a geography.
+
+        The GeoJSON upload is always shown so that a geography can be added to baselines whose
+        zones are not available in FDW. The fieldsets are copied so that removing the map for one
+        baseline does not remove it from the class-level fieldsets used for every other baseline.
         """
         fieldsets = deepcopy(super().get_fieldsets(request, obj=obj))
         if not (obj and obj.geography):
-            hidden_fields = {"geography", "remove_geography"}
             for fieldset in fieldsets:
                 if fieldset[0] == "Additional":
-                    fieldset[1]["fields"] = [field for field in fieldset[1]["fields"] if field not in hidden_fields]
+                    fieldset[1]["fields"] = [field for field in fieldset[1]["fields"] if field != "geography"]
                     break
         return fieldsets
 
