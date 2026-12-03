@@ -344,14 +344,18 @@ class WealthCharacteristicInstancesTestCase(TestCase):
         self.assertEqual(baseline_categories, {"VP", "P"})
 
     @patch("pipelines.assets.wealth_characteristic.get_wealth_group_dataframe")
-    def test_wealth_characteristic_instances_keeps_only_recorded_summary_zeros(self, mock_get_wealth_group_dataframe):
+    def test_wealth_characteristic_instances_saves_zero_for_empty_baseline_wealth_groups(
+        self, mock_get_wealth_group_dataframe
+    ):
         """
-        A numeric Summary zero is kept if another Wealth Group has a non-zero Summary value, and blank cells are skipped.
+        A Baseline Wealth Group without a numeric Summary value gets a 0, if another Baseline Wealth Group has one.
+        A Baseline Wealth Group without any Summary values was never completed in the BSS, so it doesn't get 0 values.
         """
         livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
         WealthGroupCategoryFactory(code="VP", name_en="Very Poor", aliases=["vp"])
         WealthGroupCategoryFactory(code="P", name_en="Poor", aliases=["p"])
-        for code in ["cattle", "goats"]:
+        WealthGroupCategoryFactory(code="M", name_en="Middle", aliases=["m"])
+        for code in ["cattle", "goats", "household size"]:
             WealthCharacteristicFactory(
                 code=code,
                 variable_type=WealthCharacteristic.VariableType.NUM,
@@ -371,35 +375,46 @@ class WealthCharacteristicInstancesTestCase(TestCase):
             livelihood_zone_baseline.livelihood_zone_id,
             livelihood_zone_baseline.reference_year_end_date.isoformat(),
         ]
-        # Column C is a VP Wealth Group interview, D is the Summary, and E and F are the Summary min and max
+        # Columns C, D and E are the VP, P and M Wealth Group interviews, F is the Summary, and G and H are the Summary
+        # min and max
         mock_get_wealth_group_dataframe.side_effect = [
             pd.DataFrame(
                 [
                     {
-                        "bss_column": "C",
-                        "wealth_group_category_original": "VP",
-                        "wealth_group_category": "VP",
+                        "bss_column": column,
+                        "wealth_group_category_original": category,
+                        "wealth_group_category": category,
                         "livelihood_zone_baseline": baseline_key,
                         "community": (*baseline_key, "Community 1"),
                         "district": "District 1",
                         "name": "Community 1",
                         "full_name": "Community 1",
-                        "natural_key": baseline_key + ["VP", "Community 1"],
-                    },
-                    {"bss_column": "D", "wealth_group_category": None, "community": None, "full_name": ""},
+                        "natural_key": baseline_key + [category, "Community 1"],
+                    }
+                    for column, category in [("C", "VP"), ("D", "P"), ("E", "M")]
+                ]
+                + [{"bss_column": "F", "wealth_group_category": None, "community": None, "full_name": ""}]
+            ),
+            pd.DataFrame(
+                [
+                    {"bss_column": "B", "full_name": "Community 1", "wealth_group_category": "VP"},
+                    {"bss_column": "C", "full_name": "Community 1", "wealth_group_category": "P"},
+                    {"bss_column": "D", "full_name": "Community 1", "wealth_group_category": "M"},
                 ]
             ),
-            pd.DataFrame([{"bss_column": "B", "full_name": "Community 1", "wealth_group_category": "VP"}]),
         ]
 
+        labels = ["number of cattle", "number of goats", "number of household size"]
         wealth_characteristic_dataframe = pd.DataFrame(
             {
-                "A": ["", "", "", "number of cattle", "number of cattle", "number of goats", "number of goats"],
-                "B": ["", "", "", "VP", "P", "VP", "P"],
-                "C": ["", "", "", 3, "", 0, ""],
-                "D": ["", "", "", 3, 0, 0, " "],
-                "E": ["", "", "", "", "", "", ""],
-                "F": ["", "", "", "", "", "", ""],
+                "A": ["", "", ""] + [label for label in labels for _ in range(3)],
+                "B": ["", "", ""] + ["VP", "P", "M"] * 3,
+                "C": ["", "", "", 3, "", "", 0, "", "", 5, "", ""],
+                "D": ["", "", "", "", "", "", "", 0, "", "", 6, ""],
+                "E": ["", "", "", "", "", "", "", "", "", "", "", ""],  # M was never completed
+                "F": ["", "", "", 3, "", "", 0, " ", "", 5, 6, ""],  # Only VP has a Summary value for cattle
+                "G": ["", "", "", 2, "", "", "", "", "", "", "", ""],
+                "H": ["", "", "", 4, "", "", "", "", "", "", "", ""],
             }
         )
         livelihood_summary_dataframe = pd.DataFrame(
@@ -417,21 +432,35 @@ class WealthCharacteristicInstancesTestCase(TestCase):
             livelihood_summary_dataframe=livelihood_summary_dataframe,
         )
 
-        values = {
-            (
-                value["wealth_characteristic_id"],
-                value["wealth_group"][2],
-                value["reference_type"],
-            ): value["value"]
+        summary_values = {
+            (value["wealth_characteristic_id"], value["wealth_group"][2]): (
+                value["value"],
+                value["min_value"],
+                value["max_value"],
+            )
             for value in output.value["WealthGroupCharacteristicValue"]
+            if value["reference_type"] == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY
         }
-        # The P cattle zero is a recorded zero because VP has a value, but nobody has goats, so their zeros are
-        # dropped, and the Summary cell that only contains a space is ignored.
+        # P doesn't have cattle, so it gets 0 for the value, min_value and max_value, rather than null.
+        # Nobody has goats, so there are no values (i.e. N/A), and a missing household size is unknown rather than 0.
+        # M doesn't have any Summary values, so it doesn't get any 0 values.
         self.assertEqual(
-            values,
+            summary_values,
             {
-                ("cattle", "VP", WealthGroupCharacteristicValue.CharacteristicReference.WEALTH_GROUP): 3,
-                ("cattle", "VP", WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY): 3,
-                ("cattle", "P", WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY): 0,
+                ("cattle", "VP"): (3, 2, 4),
+                ("cattle", "P"): (0, 0, 0),
+                ("household size", "VP"): (5, "", ""),
+                ("household size", "P"): (6, "", ""),
             },
+        )
+        # The 0 value is for the Baseline Wealth Group
+        zero_value = next(
+            value
+            for value in output.value["WealthGroupCharacteristicValue"]
+            if value["wealth_characteristic_id"] == "cattle" and value["wealth_group"][2] == "P"
+        )
+        self.assertEqual(zero_value["wealth_group"], baseline_key + ["P", ""])
+        self.assertEqual(
+            zero_value["natural_key"],
+            baseline_key + ["P", "cattle", WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY, "", ""],
         )

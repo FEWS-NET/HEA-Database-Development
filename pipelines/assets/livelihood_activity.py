@@ -53,6 +53,7 @@ import functools
 import json
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import django
@@ -115,10 +116,9 @@ WORKSHEET_MAP = {
 
 SUBTOTAL_PREFIXES = ("total", "sub-total", "subtotal", "sous-total", "revenu total", "kcal total")
 
-# Key that marks a Baseline Livelihood Activity saved for a Wealth Group that is empty or 0 in the BSS, while
-# another Baseline Wealth Group has reconciled data for the same Livelihood Strategy. Not a model field, so it is
-# not included in the fixture.
-EMPTY_BASELINE_ACTIVITY = "empty_baseline_activity"
+# Fields that are 0, rather than null, for a Baseline Wealth Group that doesn't undertake a Livelihood Strategy that
+# another Baseline Wealth Group in the BSS does undertake.
+ZERO_FILL_FIELDS = ("income", "expenditure", "percentage_kcals", "kcals_consumed")
 
 # Labels in the 'Data' worksheet that mark the start of a Livelihood Strategy whose detail is actually
 # captured on the 'Data2' or 'Data3' worksheet, e.g. 'WILD FOODS -- see worksheet Data 3'.
@@ -158,6 +158,25 @@ def _get_preview(instances: dict[str, list[dict]]) -> MetadataValue:
         for model_name, model_instances in instances.items()
     }
     return MetadataValue.md(f"```json\n{json.dumps(preview, indent=4, ensure_ascii=False)}\n```")
+
+
+def fill_zero_values_for_baseline_wealth_groups(livelihood_activities: list[dict]) -> None:
+    """
+    Set blank values to 0 in Baseline Livelihood Activities where another Baseline Wealth Group has a value.
+    """
+    baseline_activities_by_strategy = defaultdict(list)
+    for livelihood_activity in livelihood_activities:
+        if livelihood_activity["wealth_group"][3] == "":  # Baseline Wealth Groups have an empty full_name
+            baseline_activities_by_strategy[tuple(livelihood_activity["livelihood_strategy"])].append(
+                livelihood_activity
+            )
+
+    for baseline_activities in baseline_activities_by_strategy.values():
+        for field in ZERO_FILL_FIELDS:
+            if any(livelihood_activity.get(field) for livelihood_activity in baseline_activities):
+                for livelihood_activity in baseline_activities:
+                    if livelihood_activity.get(field) in (None, ""):
+                        livelihood_activity[field] = 0
 
 
 def _is_see_other_worksheet_label(label: str | None) -> bool:
@@ -1330,8 +1349,10 @@ def get_instances_from_dataframe(
                 )
             ]
 
-            # If any Baseline Wealth Group has reconciled data for this Livelihood Strategy, then also save a Livelihood
-            # Activity for the other Baseline Wealth Groups, even though they are empty or 0 in the BSS.
+            # If any Baseline Wealth Group has data for this Livelihood Strategy, then save a Livelihood Activity for
+            # every Baseline Wealth Group, so that a Wealth Group that doesn't undertake the strategy is reported as 0
+            # rather than null. The 0 values are set by fill_zero_values_for_baseline_wealth_groups() once all the
+            # strategies are finalized, because ButterProduction can still move kcals to a MilkProduction strategy.
             baseline_wealth_groups = {
                 tuple(livelihood_activity["wealth_group"])
                 for livelihood_activity in non_empty_livelihood_activities
@@ -1343,10 +1364,8 @@ def get_instances_from_dataframe(
                     if (
                         wealth_group[2]  # Make sure there is a Wealth Category
                         and wealth_group[3] == ""  # Baseline Wealth Groups only
-                        # Only one Livelihood Activity per Wealth Group, even if the BSS has duplicate columns
-                        and wealth_group not in baseline_wealth_groups
+                        and wealth_group not in baseline_wealth_groups  # Don't add a second column for a Wealth Group
                     ):
-                        livelihood_activity[EMPTY_BASELINE_ACTIVITY] = True
                         non_empty_livelihood_activities.append(livelihood_activity)
                         baseline_wealth_groups.add(wealth_group)
 
@@ -1563,11 +1582,6 @@ def get_instances_from_dataframe(
                             moved_any = True
                             for field in ["percentage_kcals", "kcals_consumed"]:
                                 milk_activity[field] = butter_activity.pop(field)
-                            # The MilkProduction activity may be an empty Baseline Livelihood Activity, but if it now
-                            # has consumption from ButterProduction, make sure it is kept. A 0 doesn't count, because
-                            # an uncompleted Wealth Group column can still produce a 0 from the BSS formula.
-                            if milk_activity["percentage_kcals"]:
-                                milk_activity.pop(EMPTY_BASELINE_ACTIVITY, None)
                     if moved_any:
                         # Add the fields to the MilkProduction strategy's attribute_rows
                         for field in ["percentage_kcals", "kcals_consumed"]:
@@ -2351,6 +2365,10 @@ def get_instances_from_dataframe(
     report_orphan_rows()
     finalize_strategy()
 
+    # Baseline Wealth Groups that don't undertake a Livelihood Strategy in the BSS have 0 values rather than null
+    if activity_type != ActivityLabel.LivelihoodActivityType.LIVELIHOOD_SUMMARY:
+        fill_zero_values_for_baseline_wealth_groups(livelihood_activities)
+
     # Augment the OtherCashIncome, WildFoodGathering, Fishing and Hunting strategies
     # from the Data2 and Data3 worksheets with additional attributes to capture what
     # section they are in and how the section subtotals are linked to the rows in the
@@ -2525,39 +2543,21 @@ def get_annotated_instances_from_dataframe(
                 summary_df[col] = pd.to_numeric(summary_df[col], errors="coerce").fillna(0)
         summary_df["wealth_group_category"] = summary_df["wealth_group"].apply(lambda x: x[2])
 
-        # Don't add empty Baseline Livelihood Activities for Wealth Groups that don't have any reconciled data in the
-        # Livelihood Summary, e.g. a VP column that is present in the BSS but was never completed.
+        # A Baseline Wealth Group without any reconciled data in the Livelihood Summary is a column that was never
+        # completed in the BSS, e.g. the VP column in SO03, so it is N/A rather than 0 for every Livelihood Strategy.
+        # Therefore, remove its Livelihood Activities that don't have any values, i.e. the ones that only contain the
+        # 0 values from fill_zero_values_for_baseline_wealth_groups().
         reconciled_wealth_group_categories = set(
-            summary_df.loc[
-                summary_df[["income", "expenditure", "percentage_kcals", "kcals_consumed"]].ne(0).any(axis="columns"),
-                "wealth_group_category",
-            ]
+            summary_df.loc[summary_df[list(ZERO_FILL_FIELDS)].ne(0).any(axis="columns"), "wealth_group_category"]
         )
-        # A BSS can also contain the same Livelihood Strategy on more than one row, so an empty Livelihood Activity
-        # from one row can have the same natural key as a Livelihood Activity with values from another row. Only one
-        # of them passes validation, so don't add an empty Livelihood Activity if its natural key is already used.
-        used_natural_keys = {
-            tuple(livelihood_activity["natural_key"])
+        output.value["LivelihoodActivity"] = [
+            livelihood_activity
             for livelihood_activity in output.value["LivelihoodActivity"]
-            if not livelihood_activity.get(EMPTY_BASELINE_ACTIVITY)
-        }
-        livelihood_activities = []
-        num_empty_baseline_livelihood_activities = 0
-        for livelihood_activity in output.value["LivelihoodActivity"]:
-            # Remove the marker, which isn't a model field
-            if livelihood_activity.pop(EMPTY_BASELINE_ACTIVITY, False):
-                natural_key = tuple(livelihood_activity["natural_key"])
-                if (
-                    livelihood_activity["wealth_group"][2] not in reconciled_wealth_group_categories
-                    or natural_key in used_natural_keys
-                ):
-                    continue
-                used_natural_keys.add(natural_key)
-                num_empty_baseline_livelihood_activities += 1
-            livelihood_activities.append(livelihood_activity)
-        output.value["LivelihoodActivity"] = livelihood_activities
+            if livelihood_activity["wealth_group"][3] != ""  # Community Wealth Groups are unchanged
+            or livelihood_activity["wealth_group"][2] in reconciled_wealth_group_categories
+            or any(livelihood_activity.get(field) for field in ("quantity_produced",) + ZERO_FILL_FIELDS)
+        ]
         output.metadata["num_livelihood_activities"] = len(output.value["LivelihoodActivity"])
-        output.metadata["num_empty_baseline_livelihood_activities"] = num_empty_baseline_livelihood_activities
         output.metadata["preview"] = _get_preview(output.value)
 
         summary_df = (
