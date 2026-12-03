@@ -1,4 +1,4 @@
 -r base.txt
 beautifulsoup4==4.12.2
 coverage==7.2.7
-safety==3.6.1
+safety==3.8.1
