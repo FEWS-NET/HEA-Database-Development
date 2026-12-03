@@ -63,7 +63,12 @@ from django.db.models.functions import Lower
 
 from ..configs import BSSMetadataConfig
 from ..partitions import bss_instances_partitions_def
-from ..utils import class_from_name, get_sample_data, prepare_lookup
+from ..utils import (
+    class_from_name,
+    get_errors_metadata,
+    get_sample_data,
+    prepare_lookup,
+)
 from .base import (
     get_all_bss_labels_dataframe,
     get_bss_dataframe,
@@ -129,11 +134,53 @@ SEE_OTHER_WORKSHEET_LABEL_PATTERN = re.compile(
 )
 
 
+def _get_preview(instances: dict[str, list[dict]]) -> MetadataValue:
+    """
+    Return a JSON preview of the instances, limited to the Baseline and first Community Livelihood Activities.
+
+    The full output is too large for the browser to render, but it can be downloaded. Instances without a
+    wealth_group, such as LivelihoodStrategy, are always included. Baseline-level instances have an empty full_name.
+    """
+    full_names = {
+        "",
+        next(
+            (a["wealth_group"][3] for a in instances.get("LivelihoodActivity", []) if a["wealth_group"][3]),
+            "",
+        ),
+    }
+    preview = {
+        model_name: [i for i in model_instances if "wealth_group" not in i or i["wealth_group"][3] in full_names]
+        for model_name, model_instances in instances.items()
+    }
+    return MetadataValue.md(f"```json\n{json.dumps(preview, indent=4, ensure_ascii=False)}\n```")
+
+
 def _is_see_other_worksheet_label(label: str | None) -> bool:
     """
     Return True if a Data-worksheet label points to detail that is captured on the Data2 or Data3 worksheet.
     """
     return bool(label) and bool(SEE_OTHER_WORKSHEET_LABEL_PATTERN.match(prepare_lookup(label)))
+
+
+def _get_row_source(label: str, label_attributes: pd.Series) -> dict:
+    """
+    Return the BSS label for a row, how it was recognized, and the attributes recognized from it.
+
+    The source is the ActivityLabel status and notes, or the matching regex template. Labels recognized by neither
+    an ActivityLabel nor a regex, but which are a Product name, have no status.
+    """
+    return {
+        "label": label,
+        "source": " - ".join(filter(None, [label_attributes["status"] or "Product name", label_attributes["notes"]])),
+        "attributes": {
+            attribute: value
+            for attribute, value in label_attributes.items()
+            # status and notes are already in the source, and country_id and livelihood_zone_id are the same for every row
+            if attribute not in ["activity_label", "status", "notes", "country_id", "livelihood_zone_id"]
+            and pd.notna(value)
+            and value
+        },
+    }
 
 
 def _is_section_header_label(label: str, row_values: pd.Series) -> bool:
@@ -456,7 +503,7 @@ def get_livelihood_activity_regexes() -> list:
     """
     Return a list of regex strings that the attributes associated with an activity label.
 
-    Each entry in the list is a tuple of the compiled regex, the strategy_type, a True/False value
+    Each entry in the list is a tuple of the compiled regex, the template it was built from, the strategy_type, a True/False value
     that indicates whether the regex marks the start of a new Livelihood Activity, and the attribute
     that the data in the row represents.
 
@@ -502,12 +549,12 @@ def get_livelihood_activity_regexes() -> list:
     }
     # Compile the regexes
     compiled_regexes = []
-    for pattern, strategy_type, is_start, attribute in livelihood_activity_regexes:
+    for template, strategy_type, is_start, attribute in livelihood_activity_regexes:
         try:
-            pattern = re.compile(pattern.format(**placeholder_patterns), flags=re.IGNORECASE)
-            compiled_regexes.append((pattern, strategy_type, is_start, attribute))
+            pattern = re.compile(template.format(**placeholder_patterns), flags=re.IGNORECASE)
+            compiled_regexes.append((pattern, template, strategy_type, is_start, attribute))
         except Exception as e:
-            raise ValueError(f"Invalid livelihood_activity_regexes entry: {pattern}") from e
+            raise ValueError(f"Invalid livelihood_activity_regexes entry: {template}") from e
 
     return compiled_regexes
 
@@ -533,7 +580,7 @@ def get_livelihood_activity_regular_expression_attributes(label: str) -> dict:
         "attribute": None,
         "notes": None,
     }
-    for pattern, strategy_type, is_start, attribute in get_livelihood_activity_regexes():
+    for pattern, template, strategy_type, is_start, attribute in get_livelihood_activity_regexes():
         match = pattern.fullmatch(label)
         if match:
             attributes.update(match.groupdict())
@@ -573,11 +620,9 @@ def get_livelihood_activity_regular_expression_attributes(label: str) -> dict:
             else:
                 # Attribute is a string containing the attribute name
                 attributes["attribute"] = attribute
-            # Save the matched pattern to aid trouble-shooting
+            # Save the matched template, which is much shorter than the expanded pattern, to aid trouble-shooting
             attributes["notes"] = (
-                attributes["notes"] + " " + f' r"{pattern.pattern}"'
-                if attributes["notes"]
-                else f'r"{pattern.pattern}"'
+                attributes["notes"] + " " + f' r"{template}"' if attributes["notes"] else f'r"{template}"'
             )
             # Return the first matching pattern
             return attributes
@@ -1206,8 +1251,32 @@ def get_instances_from_dataframe(
     livelihood_strategies = []
     livelihood_activities = []
     livelihood_activities_for_strategy = previous_livelihood_activities_for_strategy = []
+    # Rows containing attributes that appear before any LivelihoodStrategy has started, for example because the
+    # label that starts the strategy (such as 'lait de chamelle') has been deleted from the BSS. These rows are
+    # ignored and reported as a single error so that the remaining Livelihood Activities in the BSS still load.
+    orphan_rows: list[tuple[int, str, str]] = []
 
-    # Define inline functions
+    def report_orphan_rows():
+        """
+        Record an error for any rows with attributes that were found without an existing Livelihood Strategy.
+        """
+        if orphan_rows:
+            errors.append(
+                "Found attributes without an existing LivelihoodStrategy in rows %s-%s, so these rows have been "
+                "ignored. Check whether the label that starts the LivelihoodStrategy is missing from row %s or "
+                "earlier:\n%s"
+                % (
+                    orphan_rows[0][0],
+                    orphan_rows[-1][0],
+                    orphan_rows[0][0],
+                    "\n".join(
+                        f"  row {orphan_row}: '{orphan_label}': {orphan_attributes}"
+                        for orphan_row, orphan_label, orphan_attributes in orphan_rows
+                    ),
+                )
+            )
+            orphan_rows.clear()
+
     def finalize_strategy():
         """
         Finalize and save the current Livelihood Strategy if it has non-empty Livelihood Activities.
@@ -1352,7 +1421,6 @@ def get_instances_from_dataframe(
 
                 # Normalize the `type_of_milk_sold_or_other_uses`, e.g. from `type of milk sold/other use (skim=0, whole=1)`  # NOQA: E501
                 if "type_of_milk_sold_or_other_uses" in livelihood_strategy["attribute_rows"]:
-                    livelihood_strategy["attribute_rows"]["type_of_milk_sold_or_other_uses"] = row
                     for livelihood_activity in livelihood_activities_for_strategy:
                         livelihood_activity["type_of_milk_sold_or_other_uses"] = (
                             MilkProduction.MilkType.WHOLE
@@ -1476,6 +1544,12 @@ def get_instances_from_dataframe(
                                 and field in livelihood_strategy["attribute_rows"]
                             ):
                                 milk_strategy["attribute_rows"][field] = livelihood_strategy["attribute_rows"][field]
+                                field_row = livelihood_strategy["attribute_rows"][field]
+                                # A calculated kcals_consumed points at the next strategy's row and has no source
+                                if field_row in livelihood_strategy["row_sources"]:
+                                    milk_strategy["row_sources"][field_row] = livelihood_strategy["row_sources"][
+                                        field_row
+                                    ]
                         # If we have moved all of the percentage_kcals and kcals_consumed from the ButterProduction
                         # livelihood activities, then remove these attributes from the ButterProduction strategy.
                         for field in ["percentage_kcals", "kcals_consumed"]:
@@ -1778,8 +1852,8 @@ def get_instances_from_dataframe(
                     strategy_type = LivelihoodStrategyType.OTHER_PURCHASE
                 else:
                     errors.append(
-                        "Invalid strategy_type %s for attribute %s from label '%s'"
-                        % (strategy_type, activity_attribute, label)
+                        "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
+                        % (strategy_type, activity_attribute, label, row)
                     )
                     activity_attribute = None
             elif strategy_type == "CashIncome_or_Purchase":
@@ -1789,8 +1863,8 @@ def get_instances_from_dataframe(
                     strategy_type = LivelihoodStrategyType.OTHER_PURCHASE
                 else:
                     errors.append(
-                        "Invalid strategy_type %s for attribute %s from label '%s'"
-                        % (strategy_type, activity_attribute, label)
+                        "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
+                        % (strategy_type, activity_attribute, label, row)
                     )
                     activity_attribute = None
 
@@ -1835,6 +1909,9 @@ def get_instances_from_dataframe(
             "product_id_original": label_attributes.get("product_id_original", None),
             "unit_of_measure_original": label_attributes.get("unit_of_measure_id_original", None),
         }
+        # Keep track of how the label in each row was recognized, to aid trouble-shooting. Attributes inferred by
+        # the rules in this function record the current row in attribute_rows, but the row source describes the label.
+        livelihood_strategy["row_sources"] = {row: _get_row_source(label, label_attributes)}
         # Keep track of which row each attribute came from, to aid trouble-shooting
         livelihood_strategy["attribute_rows"] = {
             attribute: row
@@ -1864,6 +1941,15 @@ def get_instances_from_dataframe(
             }
             for i in range(len(value_columns))
         ]
+
+        # The label that starts a PaymentInKind Livelihood Strategy may also specify the payment_product, for
+        # example the 'Exode: nbr. pers par Mènage' Override for Labor Migration. Some of these strategies don't
+        # have a subsequent 'paiement en kg par fois (céréale)' row that specifies the payment_product, so use the
+        # value from the start label as the default for the Livelihood Activities. Don't record it in the
+        # attribute_rows, so that a subsequent payment_per_time row can still override it without raising an error.
+        if label_attributes["payment_product_id"] and "payment_product_id" in activity_field_names:
+            for livelihood_activity in livelihood_activities_for_strategy:
+                livelihood_activity["payment_product_id"] = label_attributes["payment_product_id"]
 
     # Iterate over the rows
     for row in df.iloc[num_header_rows:].index:  # Ignore the Wealth Group header rows
@@ -1908,6 +1994,7 @@ def get_instances_from_dataframe(
 
             if label_attributes["is_start"]:
 
+                report_orphan_rows()
                 finalize_strategy()
                 initialize_strategy()
 
@@ -1924,7 +2011,8 @@ def get_instances_from_dataframe(
                 # We are not starting a new Livelihood Strategy, but there may be
                 # additional attributes that need to be added to the current one.
 
-                # If we have attributes but haven't started a livelihood_strategy, then raise an error.
+                # If we have attributes but haven't started a livelihood_strategy, then record the row so that it
+                # can be reported as an error, and ignore it, so that the rest of the BSS can still be loaded.
                 if not livelihood_strategy:
                     additional_attributes = [label_attributes["attribute"]] if label_attributes["attribute"] else []
                     for attribute in [
@@ -1936,10 +2024,8 @@ def get_instances_from_dataframe(
                     ]:
                         if label_attributes[attribute] and not pd.isna(label_attributes[attribute]):
                             additional_attributes.append(f"{attribute}={label_attributes[attribute]}")
-                    raise ValueError(
-                        "Found attributes from label '%s' in row %s without an existing LivelihoodStrategy: %s"
-                        % (label_attributes["activity_label"], row, ", ".join(additional_attributes))
-                    )
+                    orphan_rows.append((row, label_attributes["activity_label"], ", ".join(additional_attributes)))
+                    continue
 
                 # Only update expected keys, and only if we found a value for that attribute that doesn't conflict with
                 # an existing value.
@@ -2034,8 +2120,8 @@ def get_instances_from_dataframe(
                         activity_attribute = "payment_per_time"
                     else:
                         errors.append(
-                            "Invalid strategy_type %s for attribute %s from label '%s'"
-                            % (strategy_type, activity_attribute, label)
+                            "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
+                            % (strategy_type, activity_attribute, label, row)
                         )
                         activity_attribute = None
                 elif activity_attribute == "income_or_expenditure":
@@ -2047,8 +2133,8 @@ def get_instances_from_dataframe(
                         activity_attribute = "income"
                     else:
                         errors.append(
-                            "Invalid strategy_type %s for attribute %s from label '%s'"
-                            % (strategy_type, activity_attribute, label)
+                            "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
+                            % (strategy_type, activity_attribute, label, row)
                         )
                         activity_attribute = None
                 elif activity_attribute == "income_expenditure_or_activity_notes":
@@ -2202,6 +2288,7 @@ def get_instances_from_dataframe(
                 # Livelihood Summary section.
                 elif strategy_type:
                     livelihood_strategy["attribute_rows"][activity_attribute] = row
+                    livelihood_strategy["row_sources"][row] = _get_row_source(label, label_attributes)
                     # Assertion to prevent linting from complaining about possible None values
                     assert activity_field_names is not None, (
                         "Found activity_attribute %s from row %s, but there is no Livelihood Strategy and therefore no activity_field_names defined."
@@ -2228,7 +2315,8 @@ def get_instances_from_dataframe(
                     % (partition_key, worksheet_name, row, label)
                 ) from e
 
-    # Finalize the last strategy
+    # Report any orphaned rows that weren't followed by a new strategy, and finalize the last strategy
+    report_orphan_rows()
     finalize_strategy()
 
     # Augment the OtherCashIncome, WildFoodGathering, Fishing and Hunting strategies
@@ -2321,7 +2409,7 @@ def get_instances_from_dataframe(
         * 100,
         1,
     )
-    metadata["preview"] = MetadataValue.md(f"```json\n{json.dumps(result, indent=4, ensure_ascii=False)}\n```")
+    metadata["preview"] = _get_preview(result)
 
     if errors:
         if config.strict:
@@ -2334,7 +2422,7 @@ def get_instances_from_dataframe(
                 "Missing or inconsistent metadata in BSS %s worksheet '%s':\n%s"
                 % (partition_key, worksheet_name, "\n".join(errors))
             )
-            metadata["errors"] = MetadataValue.md(f'```text\n{"\n".join(errors)}\n```')
+            metadata["errors"] = get_errors_metadata(errors)
 
     return Output(
         result,
@@ -2554,7 +2642,9 @@ def livelihood_activity_valid_instances(
             **{"WealthGroup": wealth_characteristic_instances["WealthGroup"]},
             **livelihood_activity_instances,
         }
-    return validate_instances(context, config, livelihood_activity_instances, partition_key)
+    output = validate_instances(context, config, livelihood_activity_instances, partition_key)
+    output.metadata["preview"] = _get_preview(output.value)
+    return output
 
 
 @asset(partitions_def=bss_instances_partitions_def, io_manager_key="json_io_manager")
