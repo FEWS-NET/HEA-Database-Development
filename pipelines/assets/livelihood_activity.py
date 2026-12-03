@@ -1563,9 +1563,11 @@ def get_instances_from_dataframe(
                             moved_any = True
                             for field in ["percentage_kcals", "kcals_consumed"]:
                                 milk_activity[field] = butter_activity.pop(field)
-                            # The MilkProduction activity may be an empty Baseline Livelihood Activity, but now it
-                            # has the consumption from ButterProduction, so make sure it is kept.
-                            milk_activity.pop(EMPTY_BASELINE_ACTIVITY, None)
+                            # The MilkProduction activity may be an empty Baseline Livelihood Activity, but if it now
+                            # has consumption from ButterProduction, make sure it is kept. A 0 doesn't count, because
+                            # an uncompleted Wealth Group column can still produce a 0 from the BSS formula.
+                            if milk_activity["percentage_kcals"]:
+                                milk_activity.pop(EMPTY_BASELINE_ACTIVITY, None)
                     if moved_any:
                         # Add the fields to the MilkProduction strategy's attribute_rows
                         for field in ["percentage_kcals", "kcals_consumed"]:
@@ -2540,8 +2542,10 @@ def get_annotated_instances_from_dataframe(
             if not livelihood_activity.get(EMPTY_BASELINE_ACTIVITY)
         }
         livelihood_activities = []
+        num_empty_baseline_livelihood_activities = 0
         for livelihood_activity in output.value["LivelihoodActivity"]:
-            if livelihood_activity.get(EMPTY_BASELINE_ACTIVITY):
+            # Remove the marker, which isn't a model field
+            if livelihood_activity.pop(EMPTY_BASELINE_ACTIVITY, False):
                 natural_key = tuple(livelihood_activity["natural_key"])
                 if (
                     livelihood_activity["wealth_group"][2] not in reconciled_wealth_group_categories
@@ -2549,18 +2553,12 @@ def get_annotated_instances_from_dataframe(
                 ):
                     continue
                 used_natural_keys.add(natural_key)
+                num_empty_baseline_livelihood_activities += 1
             livelihood_activities.append(livelihood_activity)
         output.value["LivelihoodActivity"] = livelihood_activities
-        # Remove the marker, which isn't a model field, and count the empty Baseline Livelihood Activities.
-        num_empty_baseline_livelihood_activities = 0
-        for livelihood_activity in output.value["LivelihoodActivity"]:
-            if livelihood_activity.pop(EMPTY_BASELINE_ACTIVITY, False):
-                num_empty_baseline_livelihood_activities += 1
         output.metadata["num_livelihood_activities"] = len(output.value["LivelihoodActivity"])
         output.metadata["num_empty_baseline_livelihood_activities"] = num_empty_baseline_livelihood_activities
-        output.metadata["preview"] = MetadataValue.md(
-            f"```json\n{json.dumps(output.value, indent=4, ensure_ascii=False)}\n```"
-        )
+        output.metadata["preview"] = _get_preview(output.value)
 
         summary_df = (
             summary_df[

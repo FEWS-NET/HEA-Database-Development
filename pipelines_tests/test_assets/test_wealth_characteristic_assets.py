@@ -3,9 +3,10 @@ from unittest.mock import Mock, patch
 import pandas as pd
 from django.test import TestCase
 
+from baseline.models import WealthGroupCharacteristicValue
 from baseline.tests.factories import LivelihoodZoneBaselineFactory
 from metadata.lookups import WealthCharacteristicLookup
-from metadata.models import WealthCharacteristicLabel
+from metadata.models import WealthCharacteristic, WealthCharacteristicLabel
 from metadata.tests.factories import (
     WealthCharacteristicFactory,
     WealthGroupCategoryFactory,
@@ -341,3 +342,96 @@ class WealthCharacteristicInstancesTestCase(TestCase):
             if wealth_group["community"] is None
         }
         self.assertEqual(baseline_categories, {"VP", "P"})
+
+    @patch("pipelines.assets.wealth_characteristic.get_wealth_group_dataframe")
+    def test_wealth_characteristic_instances_keeps_only_recorded_summary_zeros(self, mock_get_wealth_group_dataframe):
+        """
+        A numeric Summary zero is kept if another Wealth Group has a non-zero Summary value, and blank cells are skipped.
+        """
+        livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
+        WealthGroupCategoryFactory(code="VP", name_en="Very Poor", aliases=["vp"])
+        WealthGroupCategoryFactory(code="P", name_en="Poor", aliases=["p"])
+        for code in ["cattle", "goats"]:
+            WealthCharacteristicFactory(
+                code=code,
+                variable_type=WealthCharacteristic.VariableType.NUM,
+                aliases=[f"number of {code}"],
+                has_product=False,
+                has_unit_of_measure=False,
+            )
+
+        partition_key = (
+            f"TEST~{livelihood_zone_baseline.livelihood_zone_id}~"
+            f"{livelihood_zone_baseline.reference_year_end_date.isoformat()}"
+        )
+        context = Mock()
+        context.asset_partition_key_for_output.return_value = partition_key
+
+        baseline_key = [
+            livelihood_zone_baseline.livelihood_zone_id,
+            livelihood_zone_baseline.reference_year_end_date.isoformat(),
+        ]
+        # Column C is a VP Wealth Group interview, D is the Summary, and E and F are the Summary min and max
+        mock_get_wealth_group_dataframe.side_effect = [
+            pd.DataFrame(
+                [
+                    {
+                        "bss_column": "C",
+                        "wealth_group_category_original": "VP",
+                        "wealth_group_category": "VP",
+                        "livelihood_zone_baseline": baseline_key,
+                        "community": (*baseline_key, "Community 1"),
+                        "district": "District 1",
+                        "name": "Community 1",
+                        "full_name": "Community 1",
+                        "natural_key": baseline_key + ["VP", "Community 1"],
+                    },
+                    {"bss_column": "D", "wealth_group_category": None, "community": None, "full_name": ""},
+                ]
+            ),
+            pd.DataFrame([{"bss_column": "B", "full_name": "Community 1", "wealth_group_category": "VP"}]),
+        ]
+
+        wealth_characteristic_dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "number of cattle", "number of cattle", "number of goats", "number of goats"],
+                "B": ["", "", "", "VP", "P", "VP", "P"],
+                "C": ["", "", "", 3, "", 0, ""],
+                "D": ["", "", "", 3, 0, 0, " "],
+                "E": ["", "", "", "", "", "", ""],
+                "F": ["", "", "", "", "", "", ""],
+            }
+        )
+        livelihood_summary_dataframe = pd.DataFrame(
+            {
+                "A": ["h1", "h2", "h3", "Total food", "Total income", "Total expenditure"],
+                "B": ["", "", "", 0, 0, 0],
+            },
+            index=[3, 4, 5, 6, 7, 8],
+        )
+
+        output = wealth_characteristic_instances.node_def.compute_fn.decorated_fn(
+            context=context,
+            config=Mock(),
+            wealth_characteristic_dataframe=wealth_characteristic_dataframe,
+            livelihood_summary_dataframe=livelihood_summary_dataframe,
+        )
+
+        values = {
+            (
+                value["wealth_characteristic_id"],
+                value["wealth_group"][2],
+                value["reference_type"],
+            ): value["value"]
+            for value in output.value["WealthGroupCharacteristicValue"]
+        }
+        # The P cattle zero is a recorded zero because VP has a value, but nobody has goats, so their zeros are
+        # dropped, and the Summary cell that only contains a space is ignored.
+        self.assertEqual(
+            values,
+            {
+                ("cattle", "VP", WealthGroupCharacteristicValue.CharacteristicReference.WEALTH_GROUP): 3,
+                ("cattle", "VP", WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY): 3,
+                ("cattle", "P", WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY): 0,
+            },
+        )

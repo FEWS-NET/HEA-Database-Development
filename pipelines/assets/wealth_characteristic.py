@@ -534,9 +534,11 @@ def wealth_characteristic_instances(
                     if is_numeric:
                         if reference_type == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY:
                             summary_values = [value, df.loc[row, df.columns[-2]], df.loc[row, df.columns[-1]]]
-                            is_zero = is_zero_value(value) and all(
-                                is_zero_value(v) or not str(v).strip() for v in summary_values
-                            )
+                            if all(is_zero_value(v) or not str(v).strip() for v in summary_values):
+                                # Skip a blank Summary, including one that only contains spaces
+                                if not is_zero_value(value):
+                                    continue
+                                is_zero = True
                         elif is_zero_value(value):
                             continue
 
