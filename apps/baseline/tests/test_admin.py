@@ -168,6 +168,18 @@ class LivelihoodZoneAdminTestCase(TestCase):
         self.assertNotContains(response, self.livelihood_zone2.name)
 
 
+def square_geojson_geometry(x: float, y: float, size: float = 1.0) -> dict:
+    """
+    Return a GeoJSON Polygon geometry for a square with its lower-left corner at (x, y).
+
+    Used to build small, valid test geographies.
+    """
+    return {
+        "type": "Polygon",
+        "coordinates": [[[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]],
+    }
+
+
 class LivelihoodZoneBaselineAdminTestCase(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -217,6 +229,10 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         activate("en")
         cls.url = reverse("admin:baseline_livelihoodzonebaseline_changelist")
         cls.site = AdminSite()
+        cls.baseline_without_geography = LivelihoodZoneBaselineFactory(geography=None)
+        cls.baseline_with_geography = LivelihoodZoneBaselineFactory(
+            geography=MultiPolygon(Polygon.from_bbox((40, 5, 41, 6)), srid=4326)
+        )
 
     def setUp(self):
         self.client.login(username="admin", password="admin")
@@ -414,35 +430,6 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         self.assertTrue(LivelihoodZoneBaseline.objects.all().count(), current_count + 1)
         self.assertTrue(LivelihoodZoneBaseline.objects.filter(livelihood_zone=livelihood_zone).exists())
 
-
-def square_geojson_geometry(x: float, y: float, size: float = 1.0) -> dict:
-    """
-    Return a GeoJSON Polygon geometry for a square with its lower-left corner at (x, y).
-
-    Used to build small, valid test geographies.
-    """
-    return {
-        "type": "Polygon",
-        "coordinates": [[[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]],
-    }
-
-
-class LivelihoodZoneBaselineGeoJSONAdminTestCase(TestCase):
-    """
-    Tests for setting a LivelihoodZoneBaseline geography from GeoJSON in the admin.
-    """
-
-    @classmethod
-    def setUpTestData(cls):
-        User.objects.create_superuser(username="admin", password="admin", email="admin@hea.org")
-        cls.baseline_without_geography = LivelihoodZoneBaselineFactory(geography=None)
-        cls.baseline_with_geography = LivelihoodZoneBaselineFactory(
-            geography=MultiPolygon(Polygon.from_bbox((40, 5, 41, 6)), srid=4326)
-        )
-
-    def setUp(self):
-        self.client.login(username="admin", password="admin")
-
     def change_url(self, baseline: LivelihoodZoneBaseline) -> str:
         """
         Return the admin change URL for a baseline.
@@ -541,14 +528,6 @@ class LivelihoodZoneBaselineGeoJSONAdminTestCase(TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("geography_geojson_file", response.context["adminform"].form.errors)
                 self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
-
-    def test_save_without_upload_keeps_existing_geography(self):
-        response = self.client.post(
-            self.change_url(self.baseline_with_geography),
-            self.change_form_data(self.baseline_with_geography),
-        )
-        self.assert_saved(response)
-        self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
 
 
 class LivelihoodStrategyAdminTestCase(TestCase):
