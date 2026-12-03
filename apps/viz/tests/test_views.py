@@ -336,6 +336,48 @@ class BSSViewerViewTestCase(TestCase):
             html=True,
         )
 
+    def test_bss_viewer_worksheet_name_with_space(self):
+        """
+        A worksheet named 'Data 2' shows the row sources and frozen rows for 'Data2'.
+        """
+        workbook = openpyxl.Workbook()
+        workbook.active.title = "Data 2"
+        for row in range(1, 6):
+            workbook["Data 2"][f"A{row}"] = f"Label {row}"
+        content = BytesIO()
+        workbook.save(content)
+        instances = {
+            "LivelihoodStrategy": [
+                {
+                    "bss_sheet": "Data2",
+                    "row_sources": {"2": {"label": "Label 2", "source": "Override", "attributes": {}}},
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            corrected_path = Path(directory) / "corrected_files.pickle"
+            corrected_path.write_bytes(pickle.dumps(content))
+            instances_path = Path(directory) / "other_cash_income_instances.json"
+            instances_path.write_text(json.dumps(instances))
+            for asset_key, path in [
+                ("corrected_files", corrected_path),
+                ("other_cash_income_instances", instances_path),
+            ]:
+                self.instance.report_runless_asset_event(
+                    dg.AssetMaterialization(
+                        asset_key=asset_key,
+                        partition=self.partition_key,
+                        metadata={"path": dg.MetadataValue.path(str(path))},
+                    )
+                )
+            response = self.client.get(
+                self.url, {"partition_key": self.partition_key, "file": "corrected", "sheet": "Data 2"}
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["sheet_name"], "Data 2")
+        self.assertEqual(response.context["row_sources"], {2: "Override"})
+        self.assertEqual(response.context["frozen_rows"], range(3, 6))
+
     def test_bss_viewer_corrected_not_materialized(self):
         """
         The viewer explains that the corrected BSS is missing if the corrected_files asset hasn't been materialized.
