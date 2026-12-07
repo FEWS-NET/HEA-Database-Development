@@ -23,6 +23,7 @@ from dagster import (
     Output,
     asset,
 )
+from django.core.exceptions import ValidationError
 from django.db.models import F
 from gdrivefs.core import GoogleDriveFile, GoogleDriveFileSystem
 from google.oauth2 import service_account
@@ -44,7 +45,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "hea.settings.production")
 # Configure Django with our custom settings before importing any Django classes
 django.setup()
 
-from baseline.models import LivelihoodZoneBaseline  # NOQA: E402
+from baseline.models import LivelihoodZone, LivelihoodZoneBaseline  # NOQA: E402
 from common.lookups import CountryLookup  # NOQA: E402
 from metadata.models import ActivityLabel, WealthCharacteristicLabel  # NOQA: E402
 
@@ -189,6 +190,24 @@ def bss_files_inventory(config: BSSMetadataConfig, bss_metadata) -> Output[pd.Da
     )
 
 
+def validate_livelihood_zone_codes(df: pd.DataFrame) -> None:
+    """
+    Raise a ValueError if any Livelihood Zone code in the BSS Metadata fails the LivelihoodZone.code validators.
+
+    The BSS is loaded using `loaddata`, which doesn't run model validation, so apply the model's own field validators
+    here to report invalid codes, such as MG16~2025, before they are saved and used to create partition keys.
+    """
+    field = LivelihoodZone._meta.get_field("code")
+    errors = []
+    for index, code in df["code"].dropna().items():
+        try:
+            field.run_validators(str(code))
+        except ValidationError as e:
+            errors.extend(f"Row {index + 2}: {code}: {message}" for message in e.messages)
+    if errors:
+        raise ValueError("Invalid Livelihood Zone codes in the BSS Metadata worksheet:\n" + "\n".join(errors))
+
+
 @asset
 def bss_metadata(context: AssetExecutionContext, config: BSSMetadataConfig) -> Output[pd.DataFrame]:
     """
@@ -202,6 +221,8 @@ def bss_metadata(context: AssetExecutionContext, config: BSSMetadataConfig) -> O
             f = BytesIO(p.fs.export(p.path, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
 
         df = pd.read_excel(f, sheet_name="Metadata", engine="openpyxl")
+
+    validate_livelihood_zone_codes(df)
 
     df["reference_year_start_date"] = df["reference_year_start_date"].dt.date
     df["reference_year_end_date"] = df["reference_year_end_date"].dt.date
