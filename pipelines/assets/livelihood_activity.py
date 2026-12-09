@@ -835,10 +835,10 @@ def get_all_label_attributes(
             product_labels["product_id"].notna(), "label"
         ]
         # Labels that contain just a product name or alias and weren't recognized by an Activity Label or regular
-        # expression always indicate a new Livelihood Strategy with the values in the row containing income or expenditure,
-        # depending on the Livelihood Strategy.
+        # expression always indicate a new Livelihood Strategy. The values in the row are the expenditure for
+        # OtherPurchase, and descriptive notes, such as the task, for other strategy types.
         product_labels.loc[product_labels["product_id"].notna(), "is_start"] = True
-        product_labels.loc[product_labels["product_id"].notna(), "attribute"] = "income_or_expenditure"
+        product_labels.loc[product_labels["product_id"].notna(), "attribute"] = "expenditure_or_activity_notes"
         # Copy the product labels back into the main dataframe
         all_label_attributes.update(product_labels.drop(columns=["label"]))
 
@@ -2124,27 +2124,16 @@ def get_instances_from_dataframe(
                             % (strategy_type, activity_attribute, label, row)
                         )
                         activity_attribute = None
-                elif activity_attribute == "income_or_expenditure":
-                    if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.FOOD_PURCHASE:
+                elif activity_attribute == "expenditure_or_activity_notes":
+                    # A label that only names a product holds the expenditure for OtherPurchase. For other strategy
+                    # types it holds text, such as the unit of purchase or the task, and the income or expenditure
+                    # is on a later row, so we must not use those attributes here or the later row is skipped.
+                    if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
                         activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
-                        activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
-                        activity_attribute = "income"
-                    else:
-                        errors.append(
-                            "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
-                            % (strategy_type, activity_attribute, label, row)
-                        )
+                    elif pd.to_numeric(df.loc[row, value_columns], errors="coerce").notna().any():
+                        # Numbers come from a label that was only partly recognized, e.g. 'Tomate: quantité vendu',
+                        # so leave the attribute unset and report the values, rather than hide them in the notes.
                         activity_attribute = None
-                elif activity_attribute == "income_expenditure_or_activity_notes":
-                    if livelihood_strategy["strategy_type"] in (
-                        LivelihoodStrategyType.FOOD_PURCHASE,
-                        LivelihoodStrategyType.OTHER_PURCHASE,
-                    ):
-                        activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
-                        activity_attribute = "income"
                     else:
                         activity_attribute = "activity_notes"
 
