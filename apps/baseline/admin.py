@@ -4,6 +4,7 @@ from copy import deepcopy
 from django import forms
 from django.contrib import admin
 from django.contrib.gis.admin import GISModelAdmin
+from django.contrib.gis.db.models import GeometryField
 from django.utils.translation import gettext_lazy as _
 
 from common.fields import translation_fields
@@ -14,6 +15,7 @@ from .forms import (
     FoodPurchaseForm,
     LivelihoodActivityForm,
     LivelihoodStrategyForm,
+    LivelihoodZoneBaselineForm,
     MeatProductionForm,
     MilkProductionForm,
     OtherCashIncomeForm,
@@ -62,6 +64,7 @@ from .models import (
     WealthGroupCharacteristicValue,
     WildFoodGathering,
 )
+from .widgets import ReadOnlyOSMWidget
 
 admin.site.site_header = "Livelihoods Database Administration"
 admin.site.index_title = "Livelihoods Database"
@@ -201,14 +204,28 @@ class LivelihoodZoneBaselineCorrectionInlineAdmin(admin.StackedInline):
 
 class GISModelAdminReadOnly(GISModelAdmin):
     """
-    A GISModelAdmin where the geometry field is read-only
+    A GISModelAdmin where the geometry field is read-only.
+
+    The geometry form field is disabled, so Django keeps the stored value, and the widget does
+    not post the geometry, so saving the form is not limited by the size of the geometry.
     """
 
+    gis_widget = ReadOnlyOSMWidget
     # disabled set to True removes the "Delete all Features"
     gis_widget_kwargs = {"attrs": {"map_width": 1000, "modifiable": False, "disabled": True}}
 
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        """
+        Disable geometry form fields so their stored values are kept on save.
+        """
+        formfield = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if isinstance(db_field, GeometryField) and formfield is not None:
+            formfield.disabled = True
+        return formfield
+
 
 class LivelihoodZoneBaselineAdmin(LivelihoodZoneSearchMixin, GISModelAdminReadOnly):
+    form = LivelihoodZoneBaselineForm
     fieldsets = [
         (
             None,
@@ -241,6 +258,7 @@ class LivelihoodZoneBaselineAdmin(LivelihoodZoneSearchMixin, GISModelAdminReadOn
                 "classes": ["collapse", "extrapretty"],
                 "fields": [
                     "geography",
+                    "geography_geojson_file",
                     "bss_content_hash",
                     "bss_uploaded_datetime",
                     "bss_size",
@@ -362,17 +380,20 @@ class LivelihoodZoneBaselineAdmin(LivelihoodZoneSearchMixin, GISModelAdminReadOn
         return instance.poor_survival_non_food_expenditure
 
     def get_fieldsets(self, request, obj=None):
-        fieldsets = super().get_fieldsets(request, obj=obj)
-        if obj and obj.geography:
-            # Check if 'geography' field has a value
-            return fieldsets
-        else:
-            # Find the "Additional" fieldset and remove the "geography" field
+        """
+        Only show the geography map when the baseline has a geography.
+
+        The GeoJSON upload is always shown so that a geography can be added to baselines whose
+        zones are not available in FDW. The fieldsets are copied so that removing the map for one
+        baseline does not remove it from the class-level fieldsets used for every other baseline.
+        """
+        fieldsets = deepcopy(super().get_fieldsets(request, obj=obj))
+        if not (obj and obj.geography):
             for fieldset in fieldsets:
                 if fieldset[0] == "Additional":
                     fieldset[1]["fields"] = [field for field in fieldset[1]["fields"] if field != "geography"]
                     break
-            return fieldsets
+        return fieldsets
 
 
 class CommunityAdmin(LivelihoodZoneSearchMixin, GISModelAdminReadOnly):
