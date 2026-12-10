@@ -52,10 +52,15 @@
                                     <strong>{% firstof user.get_short_name user.get_username %}</strong>.&nbsp;&nbsp;
                                     <a href="https://help.fews.net/lex"
                                        target="_blank" rel="noopener noreferrer"> HELP </a> &nbsp;&nbsp;
-                                    <a href="https://help.fews.net/lex/livelihoods-explorer-api"
+                                    <a href="https://help.fews.net/en/lex/v2/livelihoods-explorer-api"
                                        target="_blank" rel="noopener noreferrer">
                                         DOCUMENTATION </a> &nbsp;&nbsp;
-                                    <a href="{% url 'rest_framework:logout' %}?next=/api/">Log out</a>
+                                    {# Django 5 LogoutView only accepts POST, so a plain link returns 405 #}
+                                    <form id="logout-form" method="post"
+                                          action="{% url 'rest_framework:logout' %}?next=/api/">
+                                        {% csrf_token %}
+                                        <button type="submit">{% translate 'Log out' %}</button>
+                                    </form>
 
                                 {% else %}
                                     {% optional_login request %}
