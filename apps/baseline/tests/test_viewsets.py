@@ -1760,10 +1760,12 @@ class BaselineWealthGroupViewSetTestCase(APITestCase):
         data = response.json()
         self.assertEqual(data["population_source"], record.livelihood_zone_baseline.population_source)
         self.assertAlmostEqual(data["percentage_of_population"], record.percentage_of_households)
-        expected_population_estimate = round(
+        # Postgres ROUND(numeric) rounds halves away from zero but Python's round() rounds halves to even,
+        # so compare to the unrounded value rather than reimplementing the database rounding.
+        expected_population_estimate = float(
             record.percentage_of_households * record.livelihood_zone_baseline.population_estimate
         )
-        self.assertEqual(data["population_estimate"], expected_population_estimate)
+        self.assertAlmostEqual(data["population_estimate"], expected_population_estimate, delta=0.5)
 
     def test_wealth_group_population_estimate_matches_lias_example(self):
 
