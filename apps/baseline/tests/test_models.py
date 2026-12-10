@@ -137,6 +137,18 @@ class LivelihoodZoneBaselineTestCase(TestCase):
         self.assertAlmostEqual(self.baseline._get_annual_kcals_cost(), expected_annual_kcals_cost)
         self.assertAlmostEqual(self.baseline._get_annual_kcals_cost_sql(), expected_annual_kcals_cost)
 
+    def test_annual_kcals_cost_is_none_without_main_staple_price(self):
+        """
+        Test that the annual kcals cost is None, rather than an error, if the main staple has no price.
+
+        For example, the pipeline saves a Poor Baseline Livelihood Activity with 0 values and no price if the main
+        staple purchase is empty for the Poor Wealth Group in the BSS.
+        """
+        LivelihoodActivity.objects.filter(pk=self.main_staple_activity.pk).update(price=None)
+        self.baseline.save()
+        self.assertIsNone(self.baseline.annual_kcals_cost)
+        self.assertIsNone(self.baseline._get_annual_kcals_cost_sql())
+
     def _precompute_bss_content_hash(self):
         """
         Factory-created test files are empty (no content to hash from), so tests

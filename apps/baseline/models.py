@@ -669,6 +669,10 @@ class LivelihoodZoneBaseline(common_models.Model):
             # Cannot calculate without household size
             return None
 
+        if poor_main_staple_category.baseline_livelihood_activity.price is None:
+            # Cannot calculate without the main staple price, e.g. if the Poor Livelihood Activity is empty in the BSS
+            return None
+
         poor_survival_other_food = (
             LivelihoodProductCategory.objects.filter(
                 basket=LivelihoodProductCategory.ProductBasket.SURVIVAL_OTHER_FOOD,
@@ -681,10 +685,15 @@ class LivelihoodZoneBaseline(common_models.Model):
                 total_expenditure=Sum("allocated_expenditure"),
             )
         )
-        main_staple_kcals_per_unit = poor_main_staple_category.baseline_livelihood_activity.extra.get(
-            "product__kcals_per_unit",
-            poor_main_staple_category.baseline_livelihood_activity.livelihood_strategy.product.kcals_per_unit,
+        # Use the kcals_per_unit from the BSS if there is one, otherwise the standard value for the product,
+        # consistent with the get_annual_kcals_cost() database function
+        main_staple_kcals_per_unit = (
+            poor_main_staple_category.baseline_livelihood_activity.extra.get("product__kcals_per_unit")
+            or poor_main_staple_category.baseline_livelihood_activity.livelihood_strategy.product.kcals_per_unit
         )
+        if not main_staple_kcals_per_unit:
+            # Cannot calculate without the main staple kcals_per_unit
+            return None
         main_staple_percentage_kcals_required = 1 - (poor_survival_other_food["total_percentage_kcals"] or 0)
         main_staple_cost = (
             2100  # kcals per person per day

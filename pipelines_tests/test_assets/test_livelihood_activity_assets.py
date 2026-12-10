@@ -9,11 +9,15 @@ from baseline.tests.factories import LivelihoodZoneBaselineFactory
 from common.models import ClassifiedProduct, UnitOfMeasure
 from common.tests.factories import ClassifiedProductFactory, CountryFactory
 from metadata.models import ActivityLabel
-from metadata.tests.factories import SeasonFactory
+from metadata.tests.factories import SeasonFactory, WealthGroupCategoryFactory
+from pipelines.assets.fixtures import get_fixture_from_instances
 from pipelines.assets.livelihood_activity import (
+    ZERO_FILL_FIELDS,
     _get_completeness_dataframe,
     _get_preview,
+    fill_zero_values_for_baseline_wealth_groups,
     get_all_label_attributes,
+    get_annotated_instances_from_dataframe,
     get_instances_from_dataframe,
     get_label_attributes,
     get_livelihood_activity_label_map,
@@ -21,6 +25,7 @@ from pipelines.assets.livelihood_activity import (
 )
 
 LIVELIHOOD_ACTIVITY = ActivityLabel.LivelihoodActivityType.LIVELIHOOD_ACTIVITY
+LIVELIHOOD_SUMMARY = ActivityLabel.LivelihoodActivityType.LIVELIHOOD_SUMMARY
 
 
 class GetActivityLabelAttributesTestCase(TestCase):
@@ -504,6 +509,173 @@ class GetActivityLabelAttributesTestCase(TestCase):
         )
         self.assertEqual(milk_activity["percentage_kcals"], 0.01)
         self.assertAlmostEqual(milk_activity["kcals_consumed"], 0.01 * 2100 * 365 * 6)
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_baseline_wealth_groups_without_values_are_saved_with_zero(self, mock_get_wealth_group_dataframe):
+        """
+        Baseline Wealth Groups that don't undertake a Livelihood Strategy in the BSS are saved with 0, not null.
+
+        A Livelihood Strategy without any Baseline data, and a Baseline Wealth Group that was never completed in the
+        BSS, don't have Baseline Livelihood Activities, i.e. they are N/A.
+        """
+        livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
+        # get_instances_from_dataframe() requires the dairy seasons
+        country = livelihood_zone_baseline.livelihood_zone.country
+        for purpose in ["MilkProduction", "ButterProduction"]:
+            SeasonFactory(country=country, purpose=purpose, aliases=["season 2"])
+        for code in ["VP", "P", "M", "BO"]:
+            WealthGroupCategoryFactory(code=code)
+        for label, additional_identifier in [
+            ("firewood expenditure", "firewood"),
+            ("charcoal expenditure", "charcoal"),
+        ]:
+            ActivityLabel.objects.create(
+                activity_label=label,
+                activity_type=LIVELIHOOD_ACTIVITY,
+                status=ActivityLabel.LabelStatus.OVERRIDE,
+                is_start=True,
+                strategy_type="OtherPurchase",
+                additional_identifier=additional_identifier,
+                attribute="expenditure",
+            )
+        ActivityLabel.objects.create(
+            activity_label="other purchases",
+            activity_type=LIVELIHOOD_SUMMARY,
+            status=ActivityLabel.LabelStatus.OVERRIDE,
+            is_start=True,
+            strategy_type="OtherPurchase",
+            attribute="expenditure",
+        )
+        get_label_attributes.cache_clear()
+        get_livelihood_activity_label_map.cache_clear()
+
+        baseline_key = list(livelihood_zone_baseline.natural_key())
+        mock_get_wealth_group_dataframe.return_value = pd.DataFrame(
+            [
+                {
+                    "bss_column": bss_column,
+                    "wealth_group_category": wealth_group_category,
+                    "community": community or None,  # Summary columns have no Community
+                    "natural_key": baseline_key + [wealth_group_category, community],
+                }
+                for bss_column, wealth_group_category, community in [
+                    ("B", "VP", "Community 1"),
+                    ("C", "P", "Community 1"),
+                    ("D", "VP", ""),
+                    ("E", "P", ""),
+                    ("F", "M", ""),
+                    ("G", "P", ""),  # Duplicate Summary column for P
+                    ("H", "BO", ""),  # Never completed in the BSS
+                ]
+            ]
+        )
+        # The fourth header row is the household size (row 40 in the BSS).
+        dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "HH size", "firewood expenditure", "charcoal expenditure"],
+                "B": ["", "", "", 5, 100, 50],
+                "C": ["", "", "", 5, "", ""],
+                "D": ["", "", "", 5, 200, ""],
+                "E": ["", "", "", 5, 0, ""],  # Recorded zero
+                "F": ["", "", "", 5, "", ""],  # Blank cell
+                "G": ["", "", "", 5, "", ""],
+                "H": ["", "", "", 5, "", ""],
+            }
+        )
+        # The Livelihood Summary has reconciled data for VP, P and M, but not for BO
+        summary_dataframe = pd.DataFrame(
+            {
+                "A": ["", "", "", "other purchases"],
+                "B": ["", "", "", 100],
+                "C": ["", "", "", ""],
+                "D": ["", "", "", 200],
+                "E": ["", "", "", 50],
+                "F": ["", "", "", 10],
+                "G": ["", "", "", ""],
+                "H": ["", "", "", ""],
+            }
+        )
+        context = Mock()
+        context.asset_partition_key_for_output.return_value = "~".join(["Country"] + baseline_key)
+
+        output = get_annotated_instances_from_dataframe(
+            context, Mock(strict=False), dataframe, summary_dataframe, LIVELIHOOD_ACTIVITY, 4
+        )
+        livelihood_activities = output.value["LivelihoodActivity"]
+
+        # The fixture contains an actual 0 rather than null for the Baseline Wealth Groups without a value, and there
+        # is only one Livelihood Activity per Wealth Group, even though the BSS has two Summary columns for P.
+        firewood = [
+            livelihood_activity
+            for livelihood_activity in livelihood_activities
+            if livelihood_activity["livelihood_strategy"][-1] == "firewood"
+        ]
+        fixture = get_fixture_from_instances({"LivelihoodActivity": firewood}).value
+        expenditure = {
+            tuple(record["fields"]["wealth_group"][2:]): record["fields"]["expenditure"] for record in fixture
+        }
+        self.assertEqual(
+            expenditure,
+            {
+                ("VP", "Community 1"): 100,  # Community Wealth Groups are unchanged
+                ("VP", ""): 200,
+                ("P", ""): 0,  # Recorded zero
+                ("M", ""): 0,  # Blank cell
+            },
+        )
+
+        # The charcoal strategy only has Community data, so it has no Baseline Livelihood Activities
+        charcoal = [
+            livelihood_activity["wealth_group"][3]
+            for livelihood_activity in livelihood_activities
+            if livelihood_activity["livelihood_strategy"][-1] == "charcoal"
+        ]
+        self.assertEqual(charcoal, ["Community 1"])
+        self.assertEqual(output.metadata["num_livelihood_activities"], len(livelihood_activities))
+
+    def test_fill_zero_values_for_baseline_wealth_groups(self):
+        """
+        Blank fields are set to 0 if another Baseline Wealth Group in the same Livelihood Strategy has a value.
+
+        Fields that no Baseline Wealth Group has a value for stay blank (N/A), Community Wealth Groups don't cause or
+        receive 0 values, and each Livelihood Strategy is filled independently.
+        """
+
+        def get_activity(wealth_group_category: str, full_name: str = "", strategy: str = "", **values) -> dict:
+            """
+            Return a Livelihood Activity for the Wealth Group and Livelihood Strategy, with the given values.
+            """
+            return {
+                "livelihood_strategy": ["ML03", "2020-09-30", "CropProduction", "R0112", "", strategy],
+                "wealth_group": ["ML03", "2020-09-30", wealth_group_category, full_name],
+                **values,
+            }
+
+        livelihood_activities = [
+            get_activity("VP", income="", percentage_kcals=0.1, kcals_consumed=383250, expenditure=None),
+            get_activity("P", income=None, percentage_kcals="", kcals_consumed=None, expenditure=""),
+            get_activity("M", income=0, percentage_kcals=0, expenditure=None),
+            get_activity("VP", "Village A", income=100),  # Community value doesn't cause 0 income
+            get_activity("P", "Village A", percentage_kcals=""),  # Community Wealth Group isn't filled
+            get_activity("P", strategy="other", percentage_kcals=""),  # Different Livelihood Strategy isn't filled
+        ]
+
+        fill_zero_values_for_baseline_wealth_groups(livelihood_activities)
+
+        self.assertEqual(
+            [
+                {field: livelihood_activity.get(field) for field in ZERO_FILL_FIELDS}
+                for livelihood_activity in livelihood_activities
+            ],
+            [
+                {"income": "", "percentage_kcals": 0.1, "kcals_consumed": 383250, "expenditure": None},
+                {"income": None, "percentage_kcals": 0, "kcals_consumed": 0, "expenditure": ""},
+                {"income": 0, "percentage_kcals": 0, "kcals_consumed": 0, "expenditure": None},
+                {"income": 100, "percentage_kcals": None, "kcals_consumed": None, "expenditure": None},
+                {"income": None, "percentage_kcals": "", "kcals_consumed": None, "expenditure": None},
+                {"income": None, "percentage_kcals": "", "kcals_consumed": None, "expenditure": None},
+            ],
+        )
 
     def test_zone_specific_season_alias(self):
         country = CountryFactory()
