@@ -11,9 +11,7 @@ from django.db.models import Exists, Q, QuerySet
 from django.http import HttpRequest
 from rest_framework.settings import api_settings
 
-from .models import LivelihoodZone, LivelihoodZoneBaseline
-
-VIEW_UNPUBLISHED_PERMISSION = "baseline.view_unpublished_livelihoodzonebaseline"
+from .models import VIEW_UNPUBLISHED_PERMISSION, LivelihoodZone, LivelihoodZoneBaseline
 
 
 class LivelihoodZoneSearchMixin:

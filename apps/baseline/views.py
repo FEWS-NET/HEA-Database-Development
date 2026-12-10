@@ -5,8 +5,7 @@ from django.utils.cache import patch_cache_control
 
 from common.fields import translation_fields
 
-from .mixins import VIEW_UNPUBLISHED_PERMISSION
-from .models import LivelihoodZoneBaseline
+from .models import VIEW_UNPUBLISHED_PERMISSION, LivelihoodZoneBaseline
 
 
 def serve_database_file(request: HttpRequest, name: str) -> HttpResponse:

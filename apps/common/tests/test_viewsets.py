@@ -157,6 +157,34 @@ class CountryViewSetTestCase(APITestCase):
         country_codes = [r["iso3166a2"] for r in result]
         self.assertNotIn(self.country4.iso3166a2, country_codes)
 
+    def test_filters_ignore_unpublished_baselines(self):
+        """
+        Test that the filters only match a country through baselines the user may see.
+
+        Otherwise a country that only has unpublished baselines appears in the public lists.
+        """
+        module = importlib.import_module("baseline.tests.factories")
+        baseline = module.LivelihoodZoneBaselineFactory(
+            livelihood_zone__country=self.country4,
+            primary_livelihood_system=self.livelihood_system_b,
+            publication_date=None,
+        )
+        module.WealthGroupFactory(livelihood_zone_baseline=baseline)
+        module.LivelihoodStrategyFactory(
+            livelihood_zone_baseline=baseline, strategy_type="FoodPurchase", season__country=self.country4
+        )
+        # Anonymous users can't see the baseline, superusers can
+        for user, expected in ((None, False), (UserFactory(), True)):
+            self.client.force_authenticate(user=user)
+            for filter_data in (
+                {"has_wealthgroups": True},
+                {"livelihood_system": self.livelihood_system_b.code},
+                {"strategy_type": "FoodPurchase"},
+            ):
+                with self.subTest(user=user, filter_data=filter_data):
+                    country_codes = [r["iso3166a2"] for r in self.client.get(self.url, filter_data).json()]
+                    self.assertEqual(self.country4.iso3166a2 in country_codes, expected)
+
 
 class CurrencyViewSetTestCase(APITestCase):
     @classmethod
@@ -386,6 +414,38 @@ class ClassifiedProductViewSetTestCase(APITestCase):
         self.assertEqual(response.status_code, 200)
         cpcs = [r["cpc"] for r in json.loads(response.content.decode("utf-8"))]
         self.assertNotIn(self.product2.cpc, cpcs)
+
+    def test_filters_ignore_unpublished_baselines(self):
+        """
+        Test that the filters only match a product through baselines the user may see.
+
+        Otherwise a product that only appears in unpublished baselines appears in the public lists.
+        """
+        module = importlib.import_module("baseline.tests.factories")
+        baseline = module.LivelihoodZoneBaselineFactory(
+            livelihood_zone__country=self.country_b,
+            primary_livelihood_system=self.livelihood_system_b,
+            publication_date=None,
+        )
+        module.WealthGroupFactory(livelihood_zone_baseline=baseline)
+        module.LivelihoodStrategyFactory(
+            livelihood_zone_baseline=baseline,
+            product=self.product2,
+            strategy_type="FoodPurchase",
+            season__country=self.country_b,
+        )
+        # Anonymous users can't see the baseline, superusers can
+        for user, expected in ((None, False), (self.superuser, True)):
+            self.client.force_authenticate(user=user)
+            for filter_data in (
+                {"has_wealthgroups": True},
+                {"country": self.country_b.iso3166a2},
+                {"livelihood_system": self.livelihood_system_b.code},
+                {"strategy_type": "FoodPurchase"},
+            ):
+                with self.subTest(user=user, filter_data=filter_data):
+                    cpcs = [r["cpc"] for r in self.client.get(self.url, filter_data).json()]
+                    self.assertEqual(self.product2.cpc in cpcs, expected)
 
 
 class UserViewSetTestCase(APITestCase):

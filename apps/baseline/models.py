@@ -232,6 +232,10 @@ class LivelihoodZone(common_models.Model):
         identifier = ["code"]
 
 
+# Grants access to all unpublished baselines, see LivelihoodZoneBaselineQuerySet.for_user
+VIEW_UNPUBLISHED_PERMISSION = "baseline.view_unpublished_livelihoodzonebaseline"
+
+
 class LivelihoodZoneBaselineQuerySet(models.QuerySet):
     """
     QuerySet for LivelihoodZoneBaseline that provides temporal filtering methods.
@@ -251,7 +255,7 @@ class LivelihoodZoneBaselineQuerySet(models.QuerySet):
         `baseline.view_unpublished_livelihoodzonebaseline` permission, or through a preview group for the baseline
         or for its source organization.
         """
-        if user.has_perm("baseline.view_unpublished_livelihoodzonebaseline"):
+        if user.has_perm(VIEW_UNPUBLISHED_PERMISSION):
             return self
         visible = Q(publication_date__lte=datetime.datetime.now(datetime.timezone.utc).date())
         if user.is_authenticated:
