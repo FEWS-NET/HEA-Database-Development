@@ -1,5 +1,6 @@
 import re
 from copy import deepcopy
+from functools import partial
 
 from django import forms
 from django.contrib import admin
@@ -817,10 +818,21 @@ class LivelihoodActivityAdmin(LivelihoodZoneSearchMixin, VisibleBaselineAdminMix
         return obj
 
     def get_form(self, request, obj=None, change=False, **kwargs):
+        """
+        Return the form for the Livelihood Activity subclass of obj, if it has one.
+
+        The subclass form is built with the Admin's formfield callback, as ModelAdmin.get_form does, so that
+        formfield_for_foreignkey still removes hidden baselines from the foreign key choices.
+        """
         if obj is not None:
             config = self._SUBCLASS_CONFIG.get(obj.strategy_type)
             if config and config.get("form"):
-                return config["form"]
+                form = config["form"]
+                return forms.modelform_factory(
+                    form._meta.model,
+                    form=form,
+                    formfield_callback=partial(self.formfield_for_dbfield, request=request),
+                )
         return super().get_form(request, obj, change, **kwargs)
 
     def get_fieldsets(self, request, obj=None):
@@ -1845,9 +1857,10 @@ class ExpandabilityFactorAdmin(LivelihoodZoneSearchMixin, VisibleBaselineAdminMi
         "wealth_group__livelihood_zone_baseline__reference_year_end_date",
         "remark",
     )
+    # RelatedOnlyFieldListFilter only lists the values in visible rows, rather than every Strategy and Wealth Group
     list_filter = (
-        "livelihood_strategy",
-        "wealth_group",
+        ("livelihood_strategy", admin.RelatedOnlyFieldListFilter),
+        ("wealth_group", admin.RelatedOnlyFieldListFilter),
     )
 
 
@@ -1887,9 +1900,10 @@ class CopingStrategyAdmin(LivelihoodZoneSearchMixin, VisibleBaselineAdminMixin, 
         *translation_fields("wealth_group__livelihood_zone_baseline__name"),
         "wealth_group__livelihood_zone_baseline__reference_year_end_date",
     )
+    # RelatedOnlyFieldListFilter only lists the values in visible rows, rather than every Strategy and Wealth Group
     list_filter = (
-        "livelihood_strategy",
-        "wealth_group",
+        ("livelihood_strategy", admin.RelatedOnlyFieldListFilter),
+        ("wealth_group", admin.RelatedOnlyFieldListFilter),
     )
 
 

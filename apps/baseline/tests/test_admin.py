@@ -1433,3 +1433,19 @@ class VisibleBaselineAdminTestCase(TestCase):
         response = self.client.get(reverse("admin:index"))
         soup = BeautifulSoup(response.content, "html.parser")
         return [stat.get_text(strip=True) for stat in soup.select(".dashboard-stats .stat-number")]
+
+    def test_activity_subclass_form_only_accepts_visible_baselines(self):
+        """
+        Test that the change form for a Livelihood Activity subclass only accepts visible Wealth Groups and Strategies.
+
+        LivelihoodActivityAdmin.get_form uses a different form for each subclass, which must still exclude the
+        Wealth Groups and Livelihood Strategies of hidden baselines from the choices it validates against.
+        """
+        request = RequestFactory().get("/")
+        request.user = self.staff_user
+        form_class = admin.site.get_model_admin(LivelihoodActivity).get_form(request, MilkProductionFactory())
+        for field in ("wealth_group", "livelihood_strategy"):
+            with self.subTest(field=field):
+                choices = form_class.base_fields[field].queryset
+                self.assertTrue(choices.filter(livelihood_zone_baseline__in=self.published_ids).exists())
+                self.assertFalse(choices.filter(livelihood_zone_baseline=self.unpublished_baseline).exists())
