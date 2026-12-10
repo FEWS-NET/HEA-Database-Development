@@ -8,8 +8,10 @@ from io import StringIO
 
 import pandas as pd
 from bs4 import BeautifulSoup
-from django.contrib.auth.models import User
+from django.contrib.auth.models import AnonymousUser, User
 from django.core.cache import cache
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.db.models import (
     Case,
     ExpressionWrapper,
@@ -25,18 +27,28 @@ from django.db.models.functions import Coalesce
 from django.urls import NoReverseMatch, reverse
 from django.utils.http import http_date
 from django.utils.timezone import now
-from rest_framework.test import APITestCase
+from hea.urls import router
+from rest_framework.request import Request
+from rest_framework.test import APIRequestFactory, APITestCase
 
+from baseline.mixins import VisibleBaselineMixin
 from baseline.models import (
     KeyParameter,
     LivelihoodActivity,
     LivelihoodProductCategory,
+    LivelihoodZone,
     LivelihoodZoneBaseline,
+    SourceOrganization,
     WealthGroup,
 )
 from baseline.serializers import BaselineLivelihoodActivitySerializer
 from common.fields import translation_fields
-from common.tests.factories import ClassifiedProductFactory, CountryFactory
+from common.tests.factories import (
+    ClassifiedProductFactory,
+    CountryFactory,
+    GroupFactory,
+    UserFactory,
+)
 from metadata.models import LivelihoodActivityScenario, LivelihoodStrategyType
 from metadata.tests.factories import (
     CharacteristicGroupFactory,
@@ -8513,3 +8525,143 @@ class CopingStrategyViewSetTestCase(APITestCase):
             content = response.content
         df = pd.read_html(content)[0].fillna("")
         self.assertEqual(len(df), self.num_records + 1)
+
+
+class VisibleBaselineViewSetTestCase(APITestCase):
+    """
+    Test that the API hides unpublished Livelihood Zone Baselines and their related data from users without access.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        """
+        Create a published and an unpublished baseline with related data, and users with different access.
+        """
+        cls.published_baseline = LivelihoodZoneBaselineFactory()
+        cls.unpublished_baseline = LivelihoodZoneBaselineFactory(publication_date=None)
+        for baseline in [cls.published_baseline, cls.unpublished_baseline]:
+            # Also creates a Community, Wealth Group and Livelihood Strategy for each baseline
+            WealthGroupCharacteristicValueFactory(wealth_group__livelihood_zone_baseline=baseline)
+            KeyParameterFactory(livelihood_strategy__livelihood_zone_baseline=baseline)
+            CommunityCropProductionFactory(community__livelihood_zone_baseline=baseline)
+        cls.unpublished_baseline.source_organization.preview_groups.add(GroupFactory())
+        cls.preview_user = UserFactory(is_superuser=False, is_staff=False)
+        cls.preview_user.groups.add(*cls.unpublished_baseline.source_organization.preview_groups.all())
+        cls.other_user = UserFactory(is_superuser=False, is_staff=False)
+        cls.superuser = UserFactory(is_superuser=True)
+        cls.all_ids = {cls.published_baseline.pk, cls.unpublished_baseline.pk}
+        cls.visible_ids = {
+            AnonymousUser(): {cls.published_baseline.pk},
+            cls.other_user: {cls.published_baseline.pk},
+            cls.preview_user: cls.all_ids,
+            cls.superuser: cls.all_ids,
+        }
+        cls.url = reverse("livelihoodzonebaseline-list")
+
+    def get_baseline_ids(self, viewset_class, user) -> set[int]:
+        """
+        Return the ids of the baselines that the rows in the viewset queryset belong to.
+        """
+        request = Request(APIRequestFactory().get("/"))
+        request.user = user
+        viewset = viewset_class(request=request, args=(), kwargs={}, format_kwarg=None, action="list")
+        lookup = viewset.baseline_lookup
+        path = lookup if lookup == "pk" else f"{lookup}__pk"
+        return set(viewset.get_queryset().values_list(path, flat=True))
+
+    def get_response_ids(self, user, url=None, **params) -> set[int]:
+        """
+        Return the ids of the baselines in the baseline list response for the user.
+        """
+        self.client.logout()
+        if user.is_authenticated:
+            self.client.force_login(user)
+        response = self.client.get(url or self.url, params)
+        self.assertEqual(response.status_code, 200)
+        return {baseline["id"] for baseline in response.json()}
+
+    def test_api_only_returns_published_baselines_and_their_previews(self):
+        """
+        Every endpoint only returns data from published baselines and those the user can preview.
+        """
+        baseline_viewsets = [
+            viewset
+            for _, viewset, _ in router.registry
+            if viewset.queryset is not None
+            and viewset.queryset.model._meta.app_label == "baseline"
+            and viewset.queryset.model not in (SourceOrganization, LivelihoodZone)
+        ]
+        for viewset in baseline_viewsets:
+            self.assertTrue(issubclass(viewset, VisibleBaselineMixin), viewset.__name__)
+            superuser_ids = self.get_baseline_ids(viewset, self.superuser)
+            if viewset.queryset.model in (LivelihoodZoneBaseline, WealthGroup, KeyParameter):
+                self.assertEqual(superuser_ids, self.all_ids, viewset.__name__)
+            for user, visible_ids in self.visible_ids.items():
+                with self.subTest(viewset=viewset.__name__, user=str(user)):
+                    self.assertEqual(self.get_baseline_ids(viewset, user), superuser_ids & visible_ids)
+
+        # The faceted search used by the Explorer only returns the baselines the user may see
+        search_url = reverse("livelihood-zone-baseline-faceted-search")
+        search_term = self.unpublished_baseline.livelihood_zone.code
+        for user, visible_ids in self.visible_ids.items():
+            with self.subTest(search_user=str(user)):
+                self.client.logout()
+                if user.is_authenticated:
+                    self.client.force_login(user)
+                results = self.client.get(search_url, {"search": search_term}).json()
+                found_ids = {
+                    baseline["id"]
+                    for category in results.values()
+                    for result in category
+                    for baseline in result["livelihood_zone_baselines"]
+                }
+                self.assertEqual(found_ids, {self.unpublished_baseline.pk} & visible_ids)
+
+    def test_baseline_list_cache_is_only_shared_by_users_who_see_published_baselines(self):
+        """
+        The cached baseline list is never served to users who can preview baselines, or filled from their results.
+        """
+        cache.clear()
+        published_ids = {self.published_baseline.pk}
+        self.assertEqual(self.get_response_ids(AnonymousUser()), published_ids)
+        self.assertEqual(self.get_response_ids(self.preview_user), self.all_ids)
+        self.assertEqual(self.get_response_ids(AnonymousUser()), published_ids)
+        self.assertEqual(self.get_response_ids(self.other_user), published_ids)
+
+        # Publishing a baseline doesn't modify it, but it still changes the ETag
+        self.client.logout()
+        etag = self.client.get(self.url).headers["ETag"]
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        LivelihoodZoneBaseline.objects.filter(pk=self.unpublished_baseline.pk).update(publication_date=today)
+        cache.clear()  # The cache key includes today's date, so the next day starts with an empty cache
+        response = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({baseline["id"] for baseline in response.json()}, self.all_ids)
+
+    def test_files_are_only_served_to_users_who_may_see_their_baseline(self):
+        """
+        BSS files follow their baseline's visibility, and files that no baseline references count as unpublished.
+        """
+        orphan_name = default_storage.save("livelihoodzonebaseline/bss/replaced.xlsx", ContentFile(b"replaced"))
+        files = [
+            (self.published_baseline.bss.url, {self.published_baseline.pk}, False),
+            (self.unpublished_baseline.bss.url, {self.unpublished_baseline.pk}, True),
+            (default_storage.url(orphan_name), set(), True),
+        ]
+        for user, visible_ids in self.visible_ids.items():
+            for url, baseline_ids, private in files:
+                with self.subTest(user=str(user), url=url):
+                    self.client.logout()
+                    if user.is_authenticated:
+                        self.client.force_login(user)
+                    if baseline_ids & visible_ids or user == self.superuser:
+                        response = self.client.get(url)
+                        self.assertEqual(response.status_code, 200)
+                        # Read the file, so that the test client closes it
+                        response.getvalue()
+                        self.assertEqual("private" in response.headers.get("Cache-Control", ""), private)
+                    else:
+                        # Capture the expected "Not Found" warning, so that the test output stays clean
+                        with self.assertLogs("django.request", level="WARNING"):
+                            response = self.client.get(url)
+                        self.assertEqual(response.status_code, 404)

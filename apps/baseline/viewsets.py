@@ -1,3 +1,5 @@
+import datetime
+import hashlib
 from collections import defaultdict
 
 import django_filters
@@ -24,7 +26,6 @@ from django.db.models import (
 )
 from django.db.models.functions import Cast, Coalesce, ExtractYear, NullIf, Round
 from django.utils import translation
-from django.utils.decorators import method_decorator
 from django.utils.translation import override
 from django.views.decorators.cache import cache_page
 from django.views.decorators.http import condition
@@ -44,11 +45,10 @@ from common.enums import AggregationScope
 from common.fields import translation_fields
 from common.filters import DefaultingDateFilter, MultiFieldFilter, UpperCaseFilter
 from common.models import ClassifiedProduct
-from common.utils import make_condition_funcs
 from common.viewsets import AggregatingViewSet, ApiOnlyPagination, BaseModelViewSet
 from metadata.models import LivelihoodStrategyType, WealthGroupCategory
 
-from .mixins import LivelihoodZoneSearchMixin
+from .mixins import LivelihoodZoneSearchMixin, VisibleBaselineMixin
 from .models import (
     BaselineLivelihoodActivity,
     BaselineSeasonalActivityOccurrence,
@@ -140,8 +140,41 @@ from .serializers import (
     WildFoodGatheringSerializer,
 )
 
-# Create condition functions for LivelihoodZoneBaseline endpoint caching
-get_baseline_etag, get_baseline_last_modified = make_condition_funcs(LivelihoodZoneBaseline)
+
+def get_baseline_last_modified(request, *args, **kwargs) -> datetime.datetime | None:
+    """
+    Return when the list of published baselines last changed, for use with Django's condition decorator.
+
+    That is the most recent modification of any baseline, or the start of the most recent publication date if that
+    is later, because a baseline becomes visible on its publication date without being modified.
+    """
+    last_modified = LivelihoodZoneBaseline.objects.aggregate(Max("modified"))["modified__max"]
+    last_published = LivelihoodZoneBaseline.objects.published().aggregate(Max("publication_date"))[
+        "publication_date__max"
+    ]
+    if last_published:
+        last_published = datetime.datetime.combine(last_published, datetime.time.min, tzinfo=datetime.timezone.utc)
+        if last_modified is None or last_published > last_modified:
+            return last_published
+    return last_modified
+
+
+def get_baseline_etag(request, *args, **kwargs) -> str | None:
+    """
+    Return a weak ETag for the list of published baselines, based on when it last changed and which are published.
+
+    The published baseline ids are included because a baseline can be published without being modified, for
+    example on the day its publication date is reached.
+
+    Uses weak ETag (W/ prefix) because we're comparing semantic equivalence of the data,
+    not byte-for-byte equality. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/ETag
+    """
+    last_modified = get_baseline_last_modified(request, *args, **kwargs)
+    if last_modified is None:
+        return None
+    published_ids = LivelihoodZoneBaseline.objects.published().order_by("pk").values_list("pk", flat=True)
+    version = f"{last_modified.isoformat()}|{','.join(str(pk) for pk in published_ids)}"
+    return f'W/"{hashlib.md5(version.encode()).hexdigest()}"'
 
 
 class SourceOrganizationFilterSet(filters.FilterSet):
@@ -303,10 +336,12 @@ class LivelihoodZoneBaselineFilterSet(filters.FilterSet):
         return queryset.filter(id__in=matching_baselines)
 
 
-class LivelihoodZoneBaselineViewSet(BaseModelViewSet):
+class LivelihoodZoneBaselineViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows livelihood zone baselines to be viewed or edited.
     """
+
+    baseline_lookup = "pk"
 
     queryset = (
         LivelihoodZoneBaseline.objects.with_bss_file_metadata()
@@ -335,10 +370,29 @@ class LivelihoodZoneBaselineViewSet(BaseModelViewSet):
             return LivelihoodZoneBaselineGeoSerializer  # Use GeoFeatureModelSerializer for GeoJSON
         return LivelihoodZoneBaselineSerializer
 
-    @method_decorator(cache_page(60 * 60 * 24))  # Cache on server for 24 hours - must be above condition per RFC 9110
-    @method_decorator(condition(etag_func=get_baseline_etag, last_modified_func=get_baseline_last_modified))
     def list(self, request, *args, **kwargs):
-        return super().list(request, *args, **kwargs)
+        """
+        List the baselines, using the server cache and conditional requests for users who see the public list.
+
+        Users who can see unpublished baselines get a fresh response every time, so that their results are never
+        cached and served to other users. The cache key includes today's date so that a baseline appears in the
+        public list on its publication date, rather than when the cached response expires.
+        """
+        if LivelihoodZoneBaseline.objects.has_unpublished_for_user(request.user):
+            return super().list(request, *args, **kwargs)
+
+        def public_list(request, *args, **kwargs):
+            """
+            Return the list of baselines for users who only see published baselines.
+            """
+            return super(LivelihoodZoneBaselineViewSet, self).list(request, *args, **kwargs)
+
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        # Cache on server for 24 hours - cache_page must be outside condition per RFC 9110
+        view = cache_page(60 * 60 * 24, key_prefix=f"livelihoodzonebaseline-{today.isoformat()}")(
+            condition(etag_func=get_baseline_etag, last_modified_func=get_baseline_last_modified)(public_list)
+        )
+        return view(request, *args, **kwargs)
 
 
 class LivelihoodProductCategoryFilterSet(filters.FilterSet):
@@ -417,7 +471,7 @@ class LivelihoodProductCategoryFilterSet(filters.FilterSet):
         ]
 
 
-class LivelihoodProductCategoryViewSet(BaseModelViewSet):
+class LivelihoodProductCategoryViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows livelihood product categories to be viewed or edited.
 
@@ -428,6 +482,8 @@ class LivelihoodProductCategoryViewSet(BaseModelViewSet):
     Use the `thresholdcomponent` endpoint to get the components of the Thresholds for each Wealth Group,
     including the Livelihood Product Categories that are inherited from the Poor Wealth Group.
     """
+
+    baseline_lookup = "baseline_livelihood_activity__livelihood_zone_baseline"
 
     queryset = LivelihoodProductCategory.objects.select_related(
         "baseline_livelihood_activity__livelihood_zone_baseline__livelihood_zone__country",
@@ -545,7 +601,7 @@ class ThresholdComponentFilterSet(filters.FilterSet):
         ]
 
 
-class ThresholdComponentViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+class ThresholdComponentViewSet(VisibleBaselineMixin, mixins.ListModelMixin, viewsets.GenericViewSet):
     """
     API endpoint that returns the components of the Survival and Livelihoods Protection Thresholds.
 
@@ -563,6 +619,8 @@ class ThresholdComponentViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     `livelihoods_protection_threshold_as_percentage_kcals`, and adding `&basket=1&basket=2&basket=3` returns the
     components that sum to its `survival_threshold_as_percentage_kcals`.
     """
+
+    baseline_lookup = "baseline_livelihood_activity__livelihood_zone_baseline"
 
     queryset = (
         LivelihoodProductCategory.objects.select_related(
@@ -613,7 +671,7 @@ class CommunityFilterSet(filters.FilterSet):
     )
 
 
-class CommunityViewSet(BaseModelViewSet):
+class CommunityViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows communities to be viewed or edited.
     """
@@ -672,7 +730,7 @@ class WealthGroupFilterSet(filters.FilterSet):
     )
 
 
-class WealthGroupViewSet(BaseModelViewSet):
+class WealthGroupViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows wealth groups to be viewed or edited.
     """
@@ -724,7 +782,7 @@ class BaselineWealthGroupFilterSet(filters.FilterSet):
     )
 
 
-class BaselineWealthGroupViewSet(BaseModelViewSet):
+class BaselineWealthGroupViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows baseline wealth groups to be viewed or edited.
     """
@@ -790,7 +848,7 @@ class CommunityWealthGroupFilterSet(filters.FilterSet):
     )
 
 
-class CommunityWealthGroupViewSet(BaseModelViewSet):
+class CommunityWealthGroupViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows community wealth groups to be viewed or edited.
     """
@@ -862,10 +920,12 @@ class WealthGroupCharacteristicValueFilterSet(filters.FilterSet):
     )
 
 
-class WealthGroupCharacteristicValueViewSet(BaseModelViewSet):
+class WealthGroupCharacteristicValueViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows wealth characteristic values to be viewed or edited.
     """
+
+    baseline_lookup = "wealth_group__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = WealthGroupCharacteristicValue.objects.select_related(
@@ -981,10 +1041,12 @@ class BaselineWealthGroupCharacteristicValueFilterSet(filters.FilterSet):
             )
 
 
-class BaselineWealthGroupCharacteristicValueViewSet(BaseModelViewSet):
+class BaselineWealthGroupCharacteristicValueViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows wealth characteristic values for baseline wealth groups to be viewed or edited.
     """
+
+    baseline_lookup = "wealth_group__livelihood_zone_baseline"
 
     queryset = BaselineWealthGroupCharacteristicValue.objects.select_related(
         "wealth_characteristic__characteristic_group",
@@ -1080,10 +1142,12 @@ class CommunityWealthGroupCharacteristicValueFilterSet(filters.FilterSet):
             )
 
 
-class CommunityWealthGroupCharacteristicValueViewSet(BaseModelViewSet):
+class CommunityWealthGroupCharacteristicValueViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows wealth characteristic values for community wealth groups to be viewed or edited.
     """
+
+    baseline_lookup = "wealth_group__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = CommunityWealthGroupCharacteristicValue.objects.select_related(
@@ -1170,7 +1234,7 @@ class LivelihoodStrategyFilterSet(filters.FilterSet):
     cpc = UpperCaseFilter("product__cpc", lookup_expr="startswith", label="Product code (CPC)")
 
 
-class LivelihoodStrategyViewSet(LivelihoodZoneSearchMixin, BaseModelViewSet):
+class LivelihoodStrategyViewSet(LivelihoodZoneSearchMixin, VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows livelihood strategies to be viewed or edited.
     """
@@ -1274,10 +1338,12 @@ class KeyParameterFilterSet(filters.FilterSet):
         ]
 
 
-class KeyParameterViewSet(LivelihoodZoneSearchMixin, BaseModelViewSet):
+class KeyParameterViewSet(LivelihoodZoneSearchMixin, VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows key parameters to be viewed or edited.
     """
+
+    baseline_lookup = "livelihood_strategy__livelihood_zone_baseline"
 
     queryset = KeyParameter.objects.select_related(
         "livelihood_strategy__livelihood_zone_baseline__livelihood_zone__country",
@@ -1391,7 +1457,7 @@ class LivelihoodActivityFilterSet(filters.FilterSet):
     )
 
 
-class LivelihoodActivityViewSet(LivelihoodZoneSearchMixin, BaseModelViewSet):
+class LivelihoodActivityViewSet(LivelihoodZoneSearchMixin, VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows livelihood activities to be viewed or edited.
     """
@@ -1837,7 +1903,7 @@ class SeasonalActivityFilterSet(filters.FilterSet):
         ]
 
 
-class SeasonalActivityViewSet(BaseModelViewSet):
+class SeasonalActivityViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows seasonal activities to be viewed or edited.
     """
@@ -1888,7 +1954,7 @@ class SeasonalActivityOccurrenceFilterSet(filters.FilterSet):
         ]
 
 
-class SeasonalActivityOccurrenceViewSet(BaseModelViewSet):
+class SeasonalActivityOccurrenceViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows seasonal activity occurrences to be viewed or edited.
     """
@@ -1927,7 +1993,7 @@ class BaselineSeasonalActivityOccurrenceFilterSet(SeasonalActivityOccurrenceFilt
         model = BaselineSeasonalActivityOccurrence
 
 
-class BaselineSeasonalActivityOccurrenceViewSet(BaseModelViewSet):
+class BaselineSeasonalActivityOccurrenceViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows zone-level seasonal activity occurrences to be viewed or edited.
     """
@@ -1972,10 +2038,12 @@ class CommunityCropProductionFilterSet(filters.FilterSet):
         ]
 
 
-class CommunityCropProductionViewSet(BaseModelViewSet):
+class CommunityCropProductionViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows community crop productions to be viewed or edited.
     """
+
+    baseline_lookup = "community__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = CommunityCropProduction.objects.select_related(
@@ -2015,10 +2083,12 @@ class CommunityLivestockFilterSet(filters.FilterSet):
         }
 
 
-class CommunityLivestockViewSet(BaseModelViewSet):
+class CommunityLivestockViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows wealth group attributes to be viewed or edited.
     """
+
+    baseline_lookup = "community__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = CommunityLivestock.objects.select_related(
@@ -2049,10 +2119,12 @@ class MarketPriceFilterSet(filters.FilterSet):
         ]
 
 
-class MarketPriceViewSet(BaseModelViewSet):
+class MarketPriceViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows market prices to be viewed or edited.
     """
+
+    baseline_lookup = "community__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = MarketPrice.objects.select_related(
@@ -2080,10 +2152,12 @@ class SeasonalProductionPerformanceFilterSet(filters.FilterSet):
         ]
 
 
-class SeasonalProductionPerformanceViewSet(BaseModelViewSet):
+class SeasonalProductionPerformanceViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows seasonal production performance to be viewed or edited.
     """
+
+    baseline_lookup = "community__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = SeasonalProductionPerformance.objects.select_related(
@@ -2106,10 +2180,12 @@ class HazardFilterSet(filters.FilterSet):
         ]
 
 
-class HazardViewSet(BaseModelViewSet):
+class HazardViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows hazards to be viewed or edited.
     """
+
+    baseline_lookup = "community__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = Hazard.objects.select_related(
@@ -2136,10 +2212,12 @@ class EventFilterSet(filters.FilterSet):
         ]
 
 
-class EventViewSet(BaseModelViewSet):
+class EventViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows events to be viewed or edited.
     """
+
+    baseline_lookup = "community__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = Event.objects.select_related(
@@ -2169,10 +2247,12 @@ class ExpandabilityFactorFilterSet(filters.FilterSet):
         ]
 
 
-class ExpandabilityFactorViewSet(BaseModelViewSet):
+class ExpandabilityFactorViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows expandability factors to be viewed or edited.
     """
+
+    baseline_lookup = "wealth_group__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = ExpandabilityFactor.objects.select_related(
@@ -2205,10 +2285,12 @@ class CopingStrategyFilterSet(filters.FilterSet):
         ]
 
 
-class CopingStrategyViewSet(BaseModelViewSet):
+class CopingStrategyViewSet(VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows coping strategies to be viewed or edited.
     """
+
+    baseline_lookup = "wealth_group__livelihood_zone_baseline"
 
     permission_classes = [IsAuthenticated]
     queryset = CopingStrategy.objects.select_related(
@@ -2230,7 +2312,7 @@ class CopingStrategyViewSet(BaseModelViewSet):
     ]
 
 
-class LivelihoodActivitySummaryViewSet(AggregatingViewSet):
+class LivelihoodActivitySummaryViewSet(VisibleBaselineMixin, AggregatingViewSet):
     """
     Aggregated summary of LivelihoodActivity data for Baseline Wealth Groups.
 
@@ -2685,7 +2767,9 @@ class LivelihoodZoneBaselineFacetedSearchView(APIView):
             baseline_ids = {r["livelihood_zone_baseline_id"] for r in rows}
             baselines_by_id = {
                 b.id: b
-                for b in LivelihoodZoneBaseline.objects.filter(id__in=baseline_ids).select_related("livelihood_zone")
+                for b in LivelihoodZoneBaseline.objects.for_user(self.request.user)
+                .filter(id__in=baseline_ids)
+                .select_related("livelihood_zone")
             }
             result = defaultdict(list)
             seen = defaultdict(set)
@@ -2698,16 +2782,20 @@ class LivelihoodZoneBaselineFacetedSearchView(APIView):
 
         if model_name == "LivelihoodSystem":
             result = defaultdict(list)
-            for b in LivelihoodZoneBaseline.objects.filter(
-                primary_livelihood_system__in=search_results
-            ).select_related("livelihood_zone"):
+            for b in (
+                LivelihoodZoneBaseline.objects.for_user(self.request.user)
+                .filter(primary_livelihood_system__in=search_results)
+                .select_related("livelihood_zone")
+            ):
                 result[b.primary_livelihood_system_id].append(b)
             return result
 
         if model_name == "LivelihoodZone":
             result = defaultdict(list)
-            for b in LivelihoodZoneBaseline.objects.filter(livelihood_zone__in=search_results).select_related(
-                "livelihood_zone"
+            for b in (
+                LivelihoodZoneBaseline.objects.for_user(self.request.user)
+                .filter(livelihood_zone__in=search_results)
+                .select_related("livelihood_zone")
             ):
                 result[b.livelihood_zone_id].append(b)
             return result
@@ -2721,7 +2809,9 @@ class LivelihoodZoneBaselineFacetedSearchView(APIView):
             baseline_ids = {r["wealth_group__livelihood_zone_baseline_id"] for r in rows}
             baselines_by_id = {
                 b.id: b
-                for b in LivelihoodZoneBaseline.objects.filter(id__in=baseline_ids).select_related("livelihood_zone")
+                for b in LivelihoodZoneBaseline.objects.for_user(self.request.user)
+                .filter(id__in=baseline_ids)
+                .select_related("livelihood_zone")
             }
             result = defaultdict(list)
             seen = defaultdict(set)
@@ -2735,7 +2825,8 @@ class LivelihoodZoneBaselineFacetedSearchView(APIView):
         if model_name == "Country":
             result = defaultdict(list)
             for b in (
-                LivelihoodZoneBaseline.objects.filter(livelihood_zone__country__in=search_results)
+                LivelihoodZoneBaseline.objects.for_user(self.request.user)
+                .filter(livelihood_zone__country__in=search_results)
                 .select_related("livelihood_zone")
                 .annotate(country_pk=F("livelihood_zone__country_id"))
             ):
@@ -2864,9 +2955,9 @@ class LivelihoodZoneBaselineFacetedSearchView(APIView):
                 baseline_ids = {r["livelihood_zone_baseline_id"] for r in rows}
                 baselines_by_id = {
                     b.id: b
-                    for b in LivelihoodZoneBaseline.objects.filter(id__in=baseline_ids).select_related(
-                        "livelihood_zone"
-                    )
+                    for b in LivelihoodZoneBaseline.objects.for_user(self.request.user)
+                    .filter(id__in=baseline_ids)
+                    .select_related("livelihood_zone")
                 }
                 type_to_baseline_ids = defaultdict(set)
                 for row in rows:
