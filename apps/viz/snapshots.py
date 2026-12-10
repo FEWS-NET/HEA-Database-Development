@@ -69,9 +69,11 @@ CACHE_TIMEOUT = 24 * 60 * 60
 # materializations or runless asset events. It must be shorter than CACHE_TIMEOUT, so snapshots never expire.
 MAX_SNAPSHOT_AGE = datetime.timedelta(hours=6)
 
-# The sensor checks the snapshots every minute. The dashboard warns that the sensor may not be running when the
-# snapshot is older than this.
-STALE_SNAPSHOT_AGE = datetime.timedelta(minutes=10)
+# The dashboard warns that the sensor may not be working when its last tick is older than this. The sensor ticks
+# every minute, and records the time as the index's "updated" at the end of each tick. Unlike the tick history in the
+# Dagster UI, which shows every attempted tick, this only captures completed ticks: a tick that raises an error before
+# it writes the index isn't recorded, so the warning also appears when the sensor is running but its ticks fail.
+STALE_SENSOR_TICK_AGE = datetime.timedelta(minutes=10)
 
 
 class AssetStatus(StrEnum):

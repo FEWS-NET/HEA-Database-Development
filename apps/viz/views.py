@@ -32,7 +32,7 @@ from upath import UPath
 from baseline.models import LivelihoodZoneBaseline
 
 from .snapshots import (
-    STALE_SNAPSHOT_AGE,
+    STALE_SENSOR_TICK_AGE,
     AssetStatus,
     PartitionStatus,
     get_index,
@@ -349,7 +349,7 @@ class PipelineStatusView(PipelineStatusMixin, TemplateView):
                 "index": index,
                 "now": now,
                 "checked": checked,
-                "is_stale": bool(checked and now - checked > STALE_SNAPSHOT_AGE),
+                "is_stale": bool(checked and now - checked > STALE_SENSOR_TICK_AGE),
                 "pipelines": [
                     {"overview": overview, "url": get_page_url(self.request, pipeline=overview["slug"])}
                     for overview in overviews
