@@ -1,25 +1,29 @@
 """
 Views for visualizing the status and quality of the HEA data and pipelines.
+
+The pipeline status views only read the JSON snapshots that the `pipeline_status_sensor` in the `pipelines` code
+location writes to the cache, and link to the Dagster UI for anything else, so they don't use Dagster.
 """
 
 import datetime
 import json
 import logging
+import os
 import pickle
 import zipfile
+from collections import Counter
 from io import BytesIO
-from typing import TYPE_CHECKING
 from urllib.parse import quote, urlencode
 
 import graphviz
 import openpyxl
-import pandas as pd
 import plotly.graph_objects as go
 from dagster import AssetKey, AssetRecordsFilter, DagsterInstance
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
-from django.core.cache import cache
-from django.http import Http404
+from django.core.paginator import Page, Paginator
+from django.http import Http404, HttpRequest
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 from django.views.generic import TemplateView
 from openpyxl.utils import get_column_letter
 from plotly.utils import PlotlyJSONEncoder
@@ -27,65 +31,172 @@ from upath import UPath
 
 from baseline.models import LivelihoodZoneBaseline
 
-if TYPE_CHECKING:
-    from pipelines.status import MonitoredPipeline
+from .snapshots import (
+    STALE_SENSOR_TICK_AGE,
+    AssetStatus,
+    PartitionStatus,
+    get_index,
+    get_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
+# The name of pipelines.partitions.bss_instances_partitions_def. Importing it would load the Dagster definitions.
+BSS_INSTANCES_PARTITIONS = "bss_instances"
 
-def get_monitored_pipelines() -> list["MonitoredPipeline"]:
+FAILURES_PER_PAGE = 50
+HEATMAP_PARTITIONS_PER_PAGE = 200
+
+# Query parameters that select what the pipeline status page shows. Changing a filter resets the pagination.
+FILTER_PARAMS = ("pipeline", "group", "status", "asset")
+PAGE_PARAMS = ("failures_page", "heatmap_page")
+
+# Tag that Dagster sets on runs for a single partition
+PARTITION_TAG = "dagster/partition"
+
+# Colors from the Dagster UI light theme (accent-green, accent-red, accent-blue and core-gray200)
+STATUS_COLORS = {
+    AssetStatus.MATERIALIZED: "#2ECC81",
+    AssetStatus.FAILED: "#C72A1C",
+    AssetStatus.IN_PROGRESS: "#4F43DD",
+    AssetStatus.MISSING: "#C2C7D0",
+}
+
+PARTITION_STATUS_COLORS = {
+    PartitionStatus.COMPLETE: STATUS_COLORS[AssetStatus.MATERIALIZED],
+    PartitionStatus.FAILED: STATUS_COLORS[AssetStatus.FAILED],
+    PartitionStatus.IN_PROGRESS: STATUS_COLORS[AssetStatus.IN_PROGRESS],
+    PartitionStatus.INCOMPLETE: "#F2A93B",
+    PartitionStatus.NOT_STARTED: STATUS_COLORS[AssetStatus.MISSING],
+}
+
+
+def get_dagster_url(path: str) -> str:
     """
-    Return the monitored pipelines from the Dagster definitions.
-
-    The pipelines module is imported here rather than at module level, because loading the Dagster definitions is
-    slow and is only required by the pipeline status views.
+    Return the url for a page in the Dagster UI, served through the Django proxy.
     """
-    from pipelines import defs
-    from pipelines.status import get_monitored_pipelines as get_pipelines
-
-    return get_pipelines(defs.resolve_asset_graph())
+    return f"/{os.environ.get('DAGSTER_WEBSERVER_PREFIX', 'pipelines')}/{path}"
 
 
-def get_monitored_pipeline(slug: str) -> "MonitoredPipeline":
+def get_dagster_asset_url(asset_key: str, **params: str) -> str:
     """
-    Return the monitored pipeline identified by `slug`, or raise Http404 if there isn't one.
+    Return the url for an asset in the Dagster UI, with optional query parameters such as `view=lineage`.
+
+    `asset_key` is a user string, so prefixed asset keys like `drc_price/normalized` keep their `/` separators.
     """
-    for pipeline in get_monitored_pipelines():
-        if pipeline.slug == slug:
-            return pipeline
-    raise Http404(f"Pipeline '{slug}' is not monitored")
+    url = get_dagster_url(f"assets/{quote(asset_key, safe='/')}")
+    return f"{url}?{urlencode(params, quote_via=quote, safe='')}" if params else url
 
 
-def get_pipeline_status(pipeline: "MonitoredPipeline", cache_seconds: int = 60) -> dict:
+def get_dagster_asset_partition_url(asset_key: str, partition_key: str) -> str:
     """
-    Return the status of every asset in the pipeline for every partition, cached for `cache_seconds`.
+    Return the url for the partitions view of an asset in the Dagster UI, with the partition selected.
     """
-    from pipelines.status import (
-        get_asset_status_dataframe,
-        get_partition_summary_dataframe,
-    )
-
-    def load() -> dict:
-        """
-        Fetch the status of the pipeline from the Dagster instance.
-        """
-        with DagsterInstance.get() as instance:
-            status_df = get_asset_status_dataframe(instance, pipeline)
-        return {
-            "status_df": status_df,
-            "summary_df": get_partition_summary_dataframe(status_df, pipeline),
-            "updated": datetime.datetime.now(datetime.timezone.utc),
-        }
-
-    return cache.get_or_set(f"pipeline_status:{pipeline.slug}", load, cache_seconds)
+    return get_dagster_asset_url(asset_key, view="partitions", partition=partition_key)
 
 
-def get_status_heatmap_figure(status_df: pd.DataFrame, asset_keys: list[str], partition_keys: list[str]) -> dict:
+def get_dagster_run_url(run_id: str) -> str:
+    """
+    Return the url for a run in the Dagster UI.
+    """
+    return get_dagster_url(f"runs/{run_id}")
+
+
+def get_dagster_partition_runs_url(partition_key: str) -> str:
+    """
+    Return the url for the Dagster UI runs list, filtered to the runs for a partition.
+    """
+    return get_dagster_url(f"runs?{urlencode({'q[]': f'tag:{PARTITION_TAG}={partition_key}'}, quote_via=quote)}")
+
+
+def get_run_context(run: dict | None) -> dict | None:
+    """
+    Return a run from a snapshot with its times as datetimes and its url in the Dagster UI, for the templates.
+    """
+    if not run:
+        return None
+    return {
+        **run,
+        "url": get_dagster_run_url(run["run_id"]),
+        "start_time": parse_datetime(run["start_time"]) if run["start_time"] else None,
+        "end_time": parse_datetime(run["end_time"]) if run["end_time"] else None,
+    }
+
+
+def get_materialization_context(materialization: dict | None) -> dict | None:
+    """
+    Return a materialization from a snapshot with its time as a datetime and its run url, for the templates.
+    """
+    if not materialization:
+        return None
+    return {
+        **materialization,
+        "timestamp": parse_datetime(materialization["timestamp"]),
+        "run_url": get_dagster_run_url(materialization["run_id"]),
+    }
+
+
+def get_overview_context(overview: dict) -> dict:
+    """
+    Return the overview of a pipeline with the failed count, percent complete and status bar, for the templates.
+    """
+    partition_count = overview["partition_count"]
+    status_counts = overview["status_counts"]
+    return {
+        **overview,
+        "failed_count": status_counts.get(PartitionStatus.FAILED, 0),
+        "percent_complete": (
+            100 * status_counts.get(PartitionStatus.COMPLETE, 0) / partition_count if partition_count else 0
+        ),
+        "status_bar": [
+            {
+                "status": str(status),
+                "count": status_counts.get(status, 0),
+                "percent": 100 * status_counts.get(status, 0) / partition_count,
+                "color": PARTITION_STATUS_COLORS[status],
+            }
+            for status in PartitionStatus
+            if partition_count and status_counts.get(status, 0)
+        ],
+        "latest_run": get_run_context(overview["latest_run"]),
+        "last_materialization": get_materialization_context(overview["last_materialization"]),
+        "updated": parse_datetime(overview["updated"]),
+    }
+
+
+def get_page_url(request: HttpRequest, fragment: str = "", **changes: str | None) -> str:
+    """
+    Return the url of the pipeline status page with some query parameters changed, and None values removed.
+
+    Changing the pipeline also clears the other filters and the partition, and changing any filter resets the pages.
+    """
+    params = request.GET.copy()
+    if "pipeline" in changes and changes["pipeline"] != params.get("pipeline"):
+        for param in (*FILTER_PARAMS, "partition"):
+            params.pop(param, None)
+    if any(param in FILTER_PARAMS for param in changes):
+        for param in PAGE_PARAMS:
+            params.pop(param, None)
+    for param, value in changes.items():
+        if value in (None, ""):
+            params.pop(param, None)
+        else:
+            params[param] = value
+    query = params.urlencode()
+    return reverse("viz:pipeline_status") + (f"?{query}" if query else "") + (f"#{fragment}" if fragment else "")
+
+
+def get_plotly_json(figure: go.Figure) -> dict:
+    """
+    Return a Plotly figure as JSON-serializable data for the `json_script` template filter.
+    """
+    return json.loads(json.dumps(figure.to_plotly_json(), cls=PlotlyJSONEncoder))
+
+
+def get_status_heatmap_figure(assets: list[str], partitions: list[dict]) -> dict:
     """
     Return the JSON data for a Plotly heatmap of asset status, with a row for each partition and a column for each asset.
     """
-    from pipelines.status import STATUS_COLORS, AssetStatus
-
     statuses = list(AssetStatus)
     status_codes = {status: code for code, status in enumerate(statuses)}
     # Stepped colorscale so that each integer status code gets a single, discrete color
@@ -94,15 +205,13 @@ def get_status_heatmap_figure(status_df: pd.DataFrame, asset_keys: list[str], pa
         colorscale.append([code / len(statuses), STATUS_COLORS[status]])
         colorscale.append([(code + 1) / len(statuses), STATUS_COLORS[status]])
 
-    pivot_df = status_df.pivot(index="partition_key", columns="asset_key", values="status").reindex(
-        index=partition_keys, columns=asset_keys
-    )
+    partition_keys = [partition["key"] for partition in partitions]
     figure = go.Figure(
         go.Heatmap(
-            z=pivot_df.map(status_codes.get).values,
-            x=asset_keys,
+            z=[[status_codes[status] for status in partition["asset_statuses"]] for partition in partitions],
+            x=assets,
             y=partition_keys,
-            customdata=pivot_df.map(str).values,
+            customdata=[partition["asset_statuses"] for partition in partitions],
             colorscale=colorscale,
             zmin=-0.5,
             zmax=len(statuses) - 0.5,
@@ -113,7 +222,7 @@ def get_status_heatmap_figure(status_df: pd.DataFrame, asset_keys: list[str], pa
         )
     )
     figure.update_layout(
-        height=160 + 22 * len(partition_keys),
+        height=160 + 22 * len(partitions),
         margin={"l": 10, "r": 10, "t": 150, "b": 10},
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -126,11 +235,47 @@ def get_status_heatmap_figure(status_df: pd.DataFrame, asset_keys: list[str], pa
             "tickvals": partition_keys,
         },
     )
-    return json.loads(json.dumps(figure.to_plotly_json(), cls=PlotlyJSONEncoder))
+    return get_plotly_json(figure)
+
+
+def get_root_failure_figure(failed_partitions: list[dict], assets: list[str], urls: dict[str, str]) -> dict | None:
+    """
+    Return the JSON data for a Plotly bar chart of the number of failed partitions at each root failure asset.
+
+    Each bar carries the url that filters the page to that asset, for the click handler. Returns None if there are
+    no failed partitions.
+    """
+    counts = Counter(asset for partition in failed_partitions for asset in partition["root_failures"])
+    chart_assets = [asset for asset in assets if counts[asset]]
+    if not chart_assets:
+        return None
+    figure = go.Figure(
+        go.Bar(
+            x=[counts[asset] for asset in chart_assets],
+            y=chart_assets,
+            orientation="h",
+            marker_color=STATUS_COLORS[AssetStatus.FAILED],
+            customdata=[urls[asset] for asset in chart_assets],
+            hovertemplate="%{y}: %{x} failed partitions<extra></extra>",
+        )
+    )
+    figure.update_layout(
+        height=80 + 26 * len(chart_assets),
+        margin={"l": 10, "r": 10, "t": 10, "b": 30},
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        xaxis={"fixedrange": True, "title": "Failed partitions"},
+        yaxis={"autorange": "reversed", "automargin": True, "fixedrange": True},
+    )
+    return get_plotly_json(figure)
 
 
 def get_asset_graph_svg(
-    partition_key: str, statuses: dict[str, str], dependencies: dict[str, list[str]], root_failures: list[str]
+    partition_key: str,
+    statuses: dict[str, str],
+    dependencies: dict[str, list[str]],
+    root_failures: list[str],
+    tooltips: dict[str, str] | None = None,
 ) -> str | None:
     """
     Return an SVG diagram of the assets in the pipeline for a partition, colored by status.
@@ -138,12 +283,7 @@ def get_asset_graph_svg(
     Root failures are drawn with a heavy border, and each asset links to its partition in the Dagster UI.
     Returns None if the Graphviz `dot` executable is not installed.
     """
-    from pipelines.status import (
-        STATUS_COLORS,
-        AssetStatus,
-        get_dagster_asset_partition_url,
-    )
-
+    tooltips = tooltips or {}
     dot = graphviz.Digraph(
         graph_attr={"rankdir": "LR", "bgcolor": "transparent"},
         node_attr={"shape": "box", "style": "rounded,filled", "fontname": "sans-serif", "fontsize": "10"},
@@ -157,7 +297,8 @@ def get_asset_graph_svg(
             penwidth="3" if asset_key in root_failures else "1",
             URL=get_dagster_asset_partition_url(asset_key, partition_key),
             target="_top",
-            tooltip=f"{asset_key}: {status}",
+            # Escape backslashes in error messages, which Graphviz would treat as escape sequences
+            tooltip=graphviz.escape(tooltips.get(asset_key, f"{asset_key}: {status}")),
         )
     for asset_key, parents in dependencies.items():
         for parent in parents:
@@ -181,187 +322,207 @@ class PipelineStatusMixin(LoginRequiredMixin, PermissionRequiredMixin):
     raise_exception = False
 
 
-class PipelineStatusIndexView(PipelineStatusMixin, TemplateView):
-    """
-    List the monitored pipelines, with the number of partitions in each status.
-    """
-
-    template_name = "viz/pipeline_status_index.html"
-
-    def get_context_data(self, **kwargs) -> dict:
-        """
-        Summarize the status of each monitored pipeline.
-        """
-        from pipelines.status import PartitionStatus
-
-        context = super().get_context_data(**kwargs)
-        pipelines = []
-        for pipeline in get_monitored_pipelines():
-            summary_df = get_pipeline_status(pipeline)["summary_df"]
-            pipelines.append(
-                {
-                    "label": pipeline.label,
-                    "terminal_asset": pipeline.terminal_asset,
-                    "asset_count": len(pipeline.asset_keys),
-                    "partition_count": len(summary_df),
-                    "status_counts": [(summary_df["status"] == status).sum() for status in PartitionStatus],
-                    "url": reverse("viz:pipeline_status", args=[pipeline.slug]),
-                }
-            )
-        context.update(
-            {
-                "title": "Pipeline Status",
-                "partition_statuses": [str(status) for status in PartitionStatus],
-                "pipelines": pipelines,
-            }
-        )
-        return context
-
-
 class PipelineStatusView(PipelineStatusMixin, TemplateView):
     """
-    Show the status of a pipeline for every partition, highlighting where each failing partition failed.
+    Show the status of the monitored pipelines, one pipeline in detail, and optionally one partition in detail.
+
+    The query string holds all the state, so views can be shared and the browser history works:
+    `pipeline`, `group`, `status`, `asset` (a root failure asset), `partition`, `failures_page` and `heatmap_page`.
     """
 
     template_name = "viz/pipeline_status.html"
 
     def get_context_data(self, **kwargs) -> dict:
         """
-        Filter the cached pipeline status by group and status and build the heatmap.
+        Build the overview from the cached index, and the pipeline and partition sections from the snapshot.
         """
-        from pipelines.status import (
-            STATUS_COLORS,
-            PartitionStatus,
-            get_dagster_asset_partition_url,
-        )
-
         context = super().get_context_data(**kwargs)
-        pipeline = get_monitored_pipeline(kwargs["pipeline"])
-        pipeline_status = get_pipeline_status(pipeline)
-        summary_df = pipeline_status["summary_df"]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        index = get_index()
+        overviews = [get_overview_context(overview) for overview in index["pipelines"]] if index else []
+        checked = parse_datetime(index["updated"]) if index else None
 
-        group = self.request.GET.get("group", "")
-        partition_status = self.request.GET.get("status", "")
-        filtered_df = summary_df
-        if group:
-            filtered_df = filtered_df[filtered_df["group"] == group]
-        if partition_status:
-            filtered_df = filtered_df[filtered_df["status"] == partition_status]
-
-        partition_url = reverse("viz:pipeline_status_partition", args=[pipeline.slug, "PARTITION_KEY"])
-        failures = [
+        slug = self.request.GET.get("pipeline") or (overviews[0]["slug"] if len(overviews) == 1 else "")
+        context.update(
             {
-                "partition_key": row.partition_key,
-                "url": partition_url.replace("PARTITION_KEY", quote(row.partition_key)),
-                "root_failures": [
-                    {"asset_key": asset_key, "url": get_dagster_asset_partition_url(asset_key, row.partition_key)}
-                    for asset_key in row.root_failures
+                "title": "Pipeline Status",
+                "index": index,
+                "now": now,
+                "checked": checked,
+                "is_stale": bool(checked and now - checked > STALE_SENSOR_TICK_AGE),
+                "pipelines": [
+                    {"overview": overview, "url": get_page_url(self.request, pipeline=overview["slug"])}
+                    for overview in overviews
                 ],
+                "selected_pipeline": slug,
             }
-            for row in filtered_df[filtered_df["status"] == PartitionStatus.FAILED].itertuples()
+        )
+        # Until the sensor has built the first snapshot, show the page without the pipeline, keeping the query
+        # string, so that it shows the requested pipeline when it reloads with the first snapshot.
+        if slug and index:
+            snapshot = get_snapshot(slug)
+            if snapshot is None:
+                raise Http404(f"Pipeline '{slug}' is not monitored")
+            context.update(self.get_pipeline_context(snapshot))
+            partition_key = self.request.GET.get("partition")
+            if partition_key:
+                context.update(self.get_partition_context(snapshot, partition_key))
+        return context
+
+    def get_pipeline_context(self, snapshot: dict) -> dict:
+        """
+        Return the context for the pipeline section: run metadata, KPI cards, root failure chart, failures and heatmap.
+        """
+        request = self.request
+        partitions = snapshot["partitions"]
+        group = request.GET.get("group", "")
+        partition_status = request.GET.get("status", "")
+        asset = request.GET.get("asset", "")
+
+        group_partitions = [partition for partition in partitions if not group or partition["group"] == group]
+        filtered_partitions = [
+            partition
+            for partition in group_partitions
+            if (not partition_status or partition["status"] == partition_status)
+            and (not asset or asset in partition["root_failures"])
         ]
 
-        context.update(
+        group_counts = Counter(partition["status"] for partition in group_partitions)
+        kpis = [
             {
-                "title": pipeline.label,
-                "pipeline": pipeline,
-                "updated": pipeline_status["updated"],
-                "groups": sorted(group for group in summary_df["group"].unique() if group),
-                "partition_statuses": [str(status) for status in PartitionStatus],
-                "selected_group": group,
-                "selected_status": partition_status,
-                "status_counts": [
-                    {"status": str(status), "count": (filtered_df["status"] == status).sum()}
-                    for status in PartitionStatus
+                "status": str(status),
+                "count": group_counts[status],
+                "color": PARTITION_STATUS_COLORS[status],
+                "is_active": partition_status == status,
+                "url": get_page_url(request, status=None if partition_status == status else str(status)),
+            }
+            for status in PartitionStatus
+        ]
+
+        # The chart counts the failed partitions, so its links select the Failed status as well as the asset
+        root_failure_chart = get_root_failure_figure(
+            [partition for partition in group_partitions if partition["status"] == PartitionStatus.FAILED],
+            snapshot["assets"],
+            {
+                asset_key: get_page_url(request, "failures", asset=asset_key, status=str(PartitionStatus.FAILED))
+                for asset_key in snapshot["assets"]
+            },
+        )
+
+        failures_page = Paginator(
+            [partition for partition in filtered_partitions if partition["status"] == PartitionStatus.FAILED],
+            FAILURES_PER_PAGE,
+        ).get_page(request.GET.get("failures_page"))
+        failures = [
+            {
+                "partition_key": partition["key"],
+                "group": partition["group"],
+                "url": get_page_url(request, "partition", partition=partition["key"]),
+                "root_failures": [
+                    {"asset_key": asset_key, "url": get_dagster_asset_partition_url(asset_key, partition["key"])}
+                    for asset_key in partition["root_failures"]
                 ],
-                "partition_count": len(filtered_df),
-                "failures": failures,
-                "legend": [{"status": str(status), "color": color} for status, color in STATUS_COLORS.items()],
-                "partition_url": partition_url,
-                "heatmap": (
-                    get_status_heatmap_figure(
-                        pipeline_status["status_df"],
-                        list(pipeline.dependencies),
-                        filtered_df["partition_key"].tolist(),
-                    )
-                    if not filtered_df.empty
-                    else None
-                ),
+                "error": partition["error"],
+                "run_url": get_dagster_run_url(partition["run_id"]) if partition["run_id"] else None,
             }
-        )
-        return context
+            for partition in failures_page.object_list
+        ]
 
-
-class PipelineStatusPartitionView(PipelineStatusMixin, TemplateView):
-    """
-    Show the status of each asset in a pipeline for a single partition, as a graph and a table.
-    """
-
-    template_name = "viz/pipeline_status_partition.html"
-
-    def get_context_data(self, **kwargs) -> dict:
-        """
-        Fetch the current status and latest runs for each asset in the pipeline for the requested partition.
-        """
-        from pipelines.partitions import bss_instances_partitions_def
-        from pipelines.status import (
-            get_asset_partition_details,
-            get_asset_status_dataframe,
-            get_dagster_asset_partition_url,
-            get_dagster_run_url,
-            get_partition_status,
-            get_root_failures,
+        heatmap_page = Paginator(filtered_partitions, HEATMAP_PARTITIONS_PER_PAGE).get_page(
+            request.GET.get("heatmap_page")
         )
 
-        context = super().get_context_data(**kwargs)
-        pipeline = get_monitored_pipeline(kwargs["pipeline"])
-        partition_key = kwargs["partition_key"]
-        with DagsterInstance.get() as instance:
-            if partition_key not in pipeline.get_partition_keys(instance):
-                raise Http404(f"Partition '{partition_key}' does not exist")
-            status_df = get_asset_status_dataframe(instance, pipeline, partition_keys=[partition_key])
-            details = get_asset_partition_details(instance, pipeline, partition_key)
+        return {
+            "snapshot": snapshot,
+            "latest_run": get_run_context(snapshot["latest_run"]),
+            "last_materialization": get_materialization_context(snapshot["last_materialization"]),
+            "terminal_asset_url": get_dagster_asset_url(snapshot["terminal_asset"], view="partitions"),
+            "lineage_url": get_dagster_asset_url(snapshot["terminal_asset"], view="lineage"),
+            "groups": sorted({partition["group"] for partition in partitions if partition["group"]}),
+            "partition_statuses": [str(status) for status in PartitionStatus],
+            "selected_group": group,
+            "selected_status": partition_status,
+            "selected_asset": asset,
+            "clear_asset_url": get_page_url(request, "failures", asset=None),
+            "kpis": kpis,
+            "partition_count": len(filtered_partitions),
+            "root_failure_chart": root_failure_chart,
+            "failures": failures,
+            "failures_page": failures_page,
+            "failures_page_urls": self.get_page_urls(failures_page, "failures_page", "failures"),
+            "heatmap": (
+                get_status_heatmap_figure(snapshot["assets"], list(heatmap_page.object_list))
+                if heatmap_page.object_list
+                else None
+            ),
+            "heatmap_page": heatmap_page,
+            "heatmap_page_urls": self.get_page_urls(heatmap_page, "heatmap_page", "heatmap"),
+            "partition_url": get_page_url(request, "partition", partition="PARTITION_KEY"),
+            "legend": [{"status": str(status), "color": color} for status, color in STATUS_COLORS.items()],
+        }
 
-        statuses = dict(zip(status_df["asset_key"], status_df["status"]))
-        root_failures = get_root_failures(statuses, pipeline.dependencies)
-        assets = []
-        for asset_key, status in statuses.items():
-            asset_details = details[asset_key]
-            assets.append(
-                {
-                    "asset_key": asset_key,
-                    "status": str(status),
-                    "is_root_failure": asset_key in root_failures,
-                    "url": get_dagster_asset_partition_url(asset_key, partition_key),
-                    "last_materialized": asset_details["last_materialized"],
-                    "last_materialized_run_url": (
-                        get_dagster_run_url(asset_details["last_materialized_run_id"])
-                        if asset_details["last_materialized_run_id"]
-                        else None
-                    ),
-                    "latest_run_url": (
-                        get_dagster_run_url(asset_details["latest_run_id"]) if asset_details["latest_run_id"] else None
-                    ),
-                }
-            )
+    def get_page_urls(self, page: Page, param: str, fragment: str) -> dict:
+        """
+        Return the urls for the previous and next pages of a paginated section.
+        """
+        return {
+            "previous": (
+                get_page_url(self.request, fragment, **{param: str(page.previous_page_number())})
+                if page.has_previous()
+                else None
+            ),
+            "next": (
+                get_page_url(self.request, fragment, **{param: str(page.next_page_number())})
+                if page.has_next()
+                else None
+            ),
+        }
 
-        context.update(
+    def get_partition_context(self, snapshot: dict, partition_key: str) -> dict:
+        """
+        Return the context for the partition section, with links to the Dagster UI for the details.
+        """
+        partition = next(
+            (partition for partition in snapshot["partitions"] if partition["key"] == partition_key), None
+        )
+        if partition is None:
+            raise Http404(f"Partition '{partition_key}' does not exist")
+        statuses = dict(zip(snapshot["assets"], partition["asset_statuses"]))
+        root_failures = partition["root_failures"]
+        assets = [
             {
-                "title": partition_key,
-                "pipeline": pipeline,
-                "partition_key": partition_key,
-                "partition_status": str(get_partition_status(statuses, pipeline.terminal_asset)),
-                "root_failures": root_failures,
-                "assets": assets,
-                "graph_svg": get_asset_graph_svg(partition_key, statuses, pipeline.dependencies, root_failures),
-                "bss_viewer_url": (
-                    f"{reverse('viz:bss_viewer')}?{urlencode({'partition_key': partition_key})}"
-                    if getattr(pipeline.partitions_def, "name", None) == bss_instances_partitions_def.name
-                    else None
-                ),
+                "asset_key": asset_key,
+                "status": status,
+                "is_root_failure": asset_key in root_failures,
+                "url": get_dagster_asset_partition_url(asset_key, partition_key),
             }
-        )
-        return context
+            for asset_key, status in statuses.items()
+        ]
+        # The snapshot has the error for the first root failure, which is the one Dagster reached first
+        error_asset = root_failures[0] if root_failures and partition["error"] else None
+        return {
+            "partition_key": partition_key,
+            "partition_status": partition["status"],
+            "root_failures": [asset for asset in assets if asset["is_root_failure"]],
+            "partition_error": partition["error"],
+            "partition_run_url": get_dagster_run_url(partition["run_id"]) if partition["run_id"] else None,
+            "assets": assets,
+            "partition_runs_url": get_dagster_partition_runs_url(partition_key),
+            "close_partition_url": get_page_url(self.request, "failures", partition=None),
+            # A pipeline's assets share its partitions definition, so only bss_instances pipelines have corrected_files
+            "bss_viewer_url": (
+                f"{reverse('viz:bss_viewer')}?{urlencode({'partition_key': partition_key})}"
+                if "corrected_files" in snapshot["assets"]
+                else None
+            ),
+            "graph_svg": get_asset_graph_svg(
+                partition_key,
+                statuses,
+                snapshot["dependencies"],
+                root_failures,
+                {error_asset: f"{error_asset}: {partition['error']}"} if error_asset else None,
+            ),
+        }
 
 
 def get_materialization_path(asset_key: str, partition_key: str) -> UPath | None:
@@ -485,14 +646,12 @@ class BSSViewerView(PipelineStatusMixin, TemplateView):
         """
         Read the selected worksheet from the selected BSS.
         """
-        from pipelines.partitions import bss_instances_partitions_def
-
         context = super().get_context_data(**kwargs)
         partition_key = self.request.GET.get("partition_key", "")
         corrected = self.request.GET.get("file") == "corrected"
         formulas = bool(self.request.GET.get("formulas"))
         with DagsterInstance.get() as instance:
-            partition_keys = sorted(instance.get_dynamic_partitions(bss_instances_partitions_def.name))
+            partition_keys = sorted(instance.get_dynamic_partitions(BSS_INSTANCES_PARTITIONS))
         context.update(
             {
                 "title": "BSS Viewer",

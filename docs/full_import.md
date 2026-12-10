@@ -134,7 +134,8 @@ Check: the run succeeds. The logs list every Community whose aliases were update
 
    Check: every partition succeeds. The "BSS import" Pipeline Status page (`/<lang>/viz/pipeline-status/`) shows the
    status of every asset from `corrected_files` to `imported_baseline` for each partition. It also reports the root
-   failure for each failed partition, so it is useful for checking stages 4 and 6.
+   failure and its error for each failed partition, with links to re-run it in Dagster, so it is useful for checking
+   stages 4 and 6. See [pipeline_status.md](pipeline_status.md).
 
 ## Rerunning part of the import
 

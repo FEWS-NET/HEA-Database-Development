@@ -608,7 +608,12 @@ ADMIN_MENU_CONFIG = [
                 "items": [
                     {
                         "label": _("Pipeline Status"),
-                        "url_name": "viz:pipeline_status_index",
+                        "url_name": "viz:pipeline_status",
+                        "perm": "common.access_dagster_ui",
+                    },
+                    {
+                        "label": _("BSS Viewer"),
+                        "url_name": "viz:bss_viewer",
                         "perm": "common.access_dagster_ui",
                     },
                     {
