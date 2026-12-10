@@ -28,7 +28,7 @@ server, either within your IDE or using a service like http://www.plantuml.com/.
 
 The Pipeline Status page (`/<lang>/viz/pipeline-status/`, linked from the Pipelines section of the
 admin sidebar) shows, for every partition of each monitored Dagster pipeline, whether it is complete and,
-if not, which asset failed first and why. It can also launch runs to complete a partition. It requires
+if not, which asset failed first and why. It links to the Dagster UI to re-run a partition. It requires
 the `common.access_dagster_ui` permission, and the `pipeline_status_sensor` must be on in Dagster.
 
 See [docs/pipeline_status.md](docs/pipeline_status.md) for how to monitor a pipeline, how the page works,

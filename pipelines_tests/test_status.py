@@ -1,3 +1,4 @@
+import dataclasses
 import datetime
 from unittest import mock
 
@@ -9,7 +10,6 @@ from django.test import SimpleTestCase, override_settings
 from pipelines import defs
 from pipelines.sensors import pipeline_status_sensor
 from pipelines.status import (
-    RUN_UPDATE_OVERLAP,
     build_snapshot,
     get_error_message,
     get_monitored_pipeline,
@@ -27,6 +27,7 @@ from viz.snapshots import (
     PartitionStatus,
     get_index,
     get_snapshot,
+    write_snapshot,
 )
 
 LOCMEM_CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
@@ -117,6 +118,16 @@ test_defs = dg.Definitions(assets=[*test_assets, extracted, loaded], sensors=[pi
 test_asset_graph = test_defs.resolve_asset_graph()
 # Prevent unwanted text from the Dagster console logger appearing in the test output
 QUIET_RUN_CONFIG = {"loggers": {"console": {"config": {"log_level": "CRITICAL"}}}}
+
+
+def set_snapshot_updated(slug: str, updated: datetime.datetime) -> None:
+    """
+    Change when the cached snapshot of a pipeline was built, to test the refresh rules without waiting.
+
+    Run update times may be stored to the second, so tests can't rely on the order of runs and snapshots that are
+    created within a second of each other.
+    """
+    write_snapshot({**get_snapshot(slug), "updated": updated.isoformat()})
 
 
 class MonitoredPipelineTestCase(SimpleTestCase):
@@ -276,7 +287,6 @@ class PipelineSnapshotTestCase(SimpleTestCase):
         super().setUpClass()
         cls.instance = dg.DagsterInstance.ephemeral()
         cls.instance.add_dynamic_partitions(partitions_def.name, cls.partition_keys)
-        cls.before_runs = datetime.datetime.now(datetime.timezone.utc)
         for partition_key in cls.partition_keys[:2]:
             dg.materialize(
                 test_assets,
@@ -345,7 +355,8 @@ class PipelineSnapshotTestCase(SimpleTestCase):
         """
         Refreshing caches a JSON snapshot for each pipeline, and an index with an overview of each one.
         """
-        index = refresh_snapshots(self.instance, self.pipelines)
+        index, refreshed = refresh_snapshots(self.instance, self.pipelines)
+        self.assertEqual(refreshed, ["daily__loaded", "end"])
         self.assertEqual([overview["slug"] for overview in index["pipelines"]], ["daily__loaded", "end"])
         self.assertIsInstance(cache.get(INDEX_KEY), str)
         self.assertEqual(get_index()["pipelines"], index["pipelines"])
@@ -374,61 +385,83 @@ class PipelineSnapshotTestCase(SimpleTestCase):
             mock.patch("pipelines.status.build_snapshot", side_effect=RuntimeError("Dagster is down")),
             self.assertLogs("pipelines.status", level="ERROR"),
         ):
-            index = refresh_snapshots(self.instance, self.pipelines, ["end"])
+            index, _ = refresh_snapshots(self.instance, self.pipelines, ["end"])
         self.assertEqual(index["errors"], {"end": "RuntimeError: Dagster is down"})
         self.assertEqual(get_snapshot("end")["updated"], previous["updated"])
         self.assertEqual([overview["slug"] for overview in index["pipelines"]], ["daily__loaded", "end"])
         # A successful refresh clears the error
-        self.assertEqual(refresh_snapshots(self.instance, self.pipelines, ["end"])["errors"], {})
+        index, _ = refresh_snapshots(self.instance, self.pipelines, ["end"])
+        self.assertEqual(index["errors"], {})
 
     def test_get_pipelines_to_refresh(self):
         """
-        Snapshots are refreshed when missing, expired, or when a run that affects them has changed.
+        Snapshots are refreshed when missing, expired, when the pipeline or its partitions change, or when a run that
+        affects them changed after they were built, missing and oldest first.
         """
-        now = datetime.datetime.now(datetime.timezone.utc)
-        self.assertEqual(
-            get_pipelines_to_refresh(self.instance, self.pipelines, None, now),
-            {"daily__loaded": "no snapshot", "end": "no snapshot"},
-        )
-        refresh_snapshots(self.instance, self.pipelines)
-        now = datetime.datetime.now(datetime.timezone.utc)
-        later = now + RUN_UPDATE_OVERLAP
-        self.assertEqual(get_pipelines_to_refresh(self.instance, self.pipelines, later, later), {})
-        # The runs from `materialize` have no asset selection, so they could affect every pipeline
-        self.assertEqual(
-            set(get_pipelines_to_refresh(self.instance, self.pipelines, self.before_runs, now)),
-            {"daily__loaded", "end"},
-        )
-        self.assertEqual(
-            get_pipelines_to_refresh(self.instance, self.pipelines, later, now + MAX_SNAPSHOT_AGE * 2),
-            {"daily__loaded": "snapshot expired", "end": "snapshot expired"},
-        )
-        # A run with an asset selection only affects the pipelines that contain one of the selected assets.
-        # It is created in a separate instance, because run update times may only be stored to the second.
+        # A separate instance, so that adding a partition doesn't affect the other tests
         with dg.DagsterInstance.ephemeral() as instance:
+            instance.add_dynamic_partitions(partitions_def.name, self.partition_keys)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            self.assertEqual(
+                get_pipelines_to_refresh(instance, self.pipelines, now),
+                {"daily__loaded": "no snapshot", "end": "no snapshot"},
+            )
+            refresh_snapshots(instance, self.pipelines)
+            self.assertEqual(get_pipelines_to_refresh(instance, self.pipelines, now), {})
+
+            set_snapshot_updated("end", now - datetime.timedelta(minutes=1))
+            self.assertEqual(
+                list(get_pipelines_to_refresh(instance, self.pipelines, now + MAX_SNAPSHOT_AGE * 2).items()),
+                [("end", "snapshot expired"), ("daily__loaded", "snapshot expired")],
+            )
+
+            # A run with an asset selection only affects the pipelines that contain one of the selected assets,
+            # and only if their snapshot was built before the run changed.
             instance.create_run_for_job(
                 dg.Definitions(assets=[extracted, loaded]).resolve_implicit_global_asset_job_def(),
                 asset_selection=frozenset({dg.AssetKey(["daily", "loaded"])}),
             )
             self.assertEqual(
-                get_pipelines_to_refresh(instance, self.pipelines, now, now), {"daily__loaded": "1 run(s) updated"}
+                get_pipelines_to_refresh(instance, self.pipelines, now), {"daily__loaded": "1 run(s) updated"}
             )
+            set_snapshot_updated("daily__loaded", now + datetime.timedelta(minutes=1))
+            self.assertEqual(get_pipelines_to_refresh(instance, self.pipelines, now), {})
+
+            # Changes without a run: a new label, or a partition added by bss_instance_sensor
+            renamed = dataclasses.replace(self.pipelines[0], label="Daily")
+            self.assertEqual(get_pipelines_to_refresh(instance, [renamed], now), {"daily__loaded": "pipeline changed"})
+            instance.add_dynamic_partitions(partitions_def.name, ["Niger~NE02~2021-01-01~new"])
+            self.assertEqual(get_pipelines_to_refresh(instance, self.pipelines, now), {"end": "partitions changed"})
 
     def test_pipeline_status_sensor(self):
         """
-        The sensor builds the missing snapshots, then skips until something changes. It never requests runs.
+        The sensor builds the missing snapshots, then only records that it checked them until something changes. It
+        never requests runs.
         """
         repository_def = test_defs.get_repository_def()
-        context = dg.build_sensor_context(instance=self.instance, repository_def=repository_def)
-        result = pipeline_status_sensor(context)
+        result = pipeline_status_sensor(dg.build_sensor_context(instance=self.instance, repository_def=repository_def))
         self.assertIsInstance(result, dg.SkipReason)
         self.assertIn("Refreshed daily__loaded (no snapshot), end (no snapshot)", result.skip_message)
         self.assertIsNotNone(get_snapshot("end"))
-        self.assertIsNotNone(datetime.datetime.fromisoformat(context.cursor))
+        checked = datetime.datetime.fromisoformat(get_index()["updated"])
 
-        # Evaluate as if the previous evaluation was after every run
-        cursor = (datetime.datetime.now(datetime.timezone.utc) + RUN_UPDATE_OVERLAP).isoformat()
-        result = pipeline_status_sensor(
-            dg.build_sensor_context(instance=self.instance, repository_def=repository_def, cursor=cursor)
-        )
+        # Evaluate as if the snapshots were built after every run
+        for slug in ("daily__loaded", "end"):
+            set_snapshot_updated(slug, datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=1))
+        result = pipeline_status_sensor(dg.build_sensor_context(instance=self.instance, repository_def=repository_def))
         self.assertEqual(result.skip_message, "Pipeline status snapshots are up to date")
+        self.assertGreater(datetime.datetime.fromisoformat(get_index()["updated"]), checked)
+
+    def test_pipeline_status_sensor_time_budget(self):
+        """
+        Once the time budget is used, the sensor leaves the remaining snapshots to the next evaluation.
+        """
+        repository_def = test_defs.get_repository_def()
+        with mock.patch("pipelines.sensors.REFRESH_TIME_BUDGET", datetime.timedelta(0)):
+            context = dg.build_sensor_context(instance=self.instance, repository_def=repository_def)
+            result = pipeline_status_sensor(context)
+            self.assertIn("Refreshed daily__loaded (no snapshot) in", result.skip_message)
+            self.assertIn("; deferred end (no snapshot) to the next evaluation", result.skip_message)
+            self.assertIsNone(get_snapshot("end"))
+            result = pipeline_status_sensor(context)
+            self.assertIn("Refreshed end (no snapshot)", result.skip_message)

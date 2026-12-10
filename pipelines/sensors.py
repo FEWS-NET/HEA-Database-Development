@@ -22,6 +22,7 @@ django.setup()
 from baseline.models import LivelihoodZoneBaseline  # NOQA: E402
 
 from .status import (  # NOQA: E402
+    REFRESH_TIME_BUDGET,
     get_monitored_pipelines,
     get_pipelines_to_refresh,
     refresh_snapshots,
@@ -63,20 +64,20 @@ def pipeline_status_sensor(context: SensorEvaluationContext) -> SkipReason:
     """
     Keeps the cached snapshots for the pipeline status dashboard up to date. It never requests runs.
 
-    A snapshot is rebuilt when it doesn't exist yet, when it is older than `MAX_SNAPSHOT_AGE`, or when a run that
-    could have materialized one of its assets has started or finished since the previous evaluation. The cursor is
-    the time of the previous evaluation. The daemon never evaluates a sensor concurrently with itself, so refreshes
-    don't overlap.
+    Each evaluation checks whether each snapshot needs rebuilding, see `get_pipelines_to_refresh`, rebuilds those that
+    do, oldest first, until `REFRESH_TIME_BUDGET` is used, and records the time of the check in the index for the
+    dashboard. Snapshots that weren't rebuilt are still due at the next evaluation, so the sensor needs no cursor.
+    The daemon never evaluates a sensor concurrently with itself, so refreshes don't overlap.
     """
-    started = datetime.datetime.now(datetime.timezone.utc)
-    runs_updated_after = datetime.datetime.fromisoformat(context.cursor) if context.cursor else None
+    timer = time.perf_counter()
     pipelines = get_monitored_pipelines(context.repository_def.asset_graph)
-    reasons = get_pipelines_to_refresh(context.instance, pipelines, runs_updated_after, started)
-    context.update_cursor(started.isoformat())
+    reasons = get_pipelines_to_refresh(context.instance, pipelines, datetime.datetime.now(datetime.timezone.utc))
+    index, refreshed = refresh_snapshots(context.instance, pipelines, reasons, REFRESH_TIME_BUDGET)
     if not reasons:
         return SkipReason("Pipeline status snapshots are up to date")
-    timer = time.perf_counter()
-    index = refresh_snapshots(context.instance, pipelines, reasons)
-    refreshed = ", ".join(f"{slug} ({reason})" for slug, reason in reasons.items())
-    errors = "".join(f"; failed {slug}: {error}" for slug, error in index["errors"].items() if slug in reasons)
-    return SkipReason(f"Refreshed {refreshed} in {time.perf_counter() - timer:.1f}s{errors}")
+    message = f"Refreshed {', '.join(f'{slug} ({reasons[slug]})' for slug in refreshed)}"
+    message += f" in {time.perf_counter() - timer:.1f}s"
+    message += "".join(f"; failed {slug}: {index['errors'][slug]}" for slug in refreshed if slug in index["errors"])
+    if deferred := [slug for slug in reasons if slug not in refreshed]:
+        message += f"; deferred {', '.join(f'{slug} ({reasons[slug]})' for slug in deferred)} to the next evaluation"
+    return SkipReason(message)

@@ -7,11 +7,7 @@ from urllib.parse import urlencode
 from django.urls import path, reverse
 from django.views.generic import RedirectView
 
-from .views import (
-    BSSViewerView,
-    PipelineStatusSnapshotView,
-    PipelineStatusView,
-)
+from .views import BSSViewerView, PipelineStatusView
 
 app_name = "viz"
 
@@ -36,7 +32,6 @@ class LegacyPipelineStatusRedirectView(RedirectView):
 urlpatterns = [
     path("bss-viewer/", BSSViewerView.as_view(), name="bss_viewer"),
     path("pipeline-status/", PipelineStatusView.as_view(), name="pipeline_status"),
-    path("pipeline-status/snapshot/", PipelineStatusSnapshotView.as_view(), name="pipeline_status_snapshot"),
     path("pipeline-status/<str:pipeline>/", LegacyPipelineStatusRedirectView.as_view()),
     path("pipeline-status/<str:pipeline>/<path:partition_key>/", LegacyPipelineStatusRedirectView.as_view()),
 ]

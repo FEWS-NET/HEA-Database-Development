@@ -1,11 +1,10 @@
 /*
- * Pipeline status dashboard: draws the Plotly charts, scrolls to the opened partition and polls for newer snapshots.
+ * Pipeline status dashboard: draws the Plotly charts and scrolls to the opened partition.
  * All state is in the url, so every interaction is a plain link or form submission.
  */
 (function () {
     "use strict";
 
-    const POLL_SECONDS = 15;
     const root = document.getElementById("pipeline-status");
     if (!root) {
         return;
@@ -44,36 +43,4 @@
             partition.scrollIntoView();
         }
     }
-
-    // Poll for a newer snapshot. Reload automatically if there was no snapshot yet, otherwise offer a reload link so
-    // the page doesn't change while it is being read.
-    const reloadLink = document.getElementById("pipeline-status-reload");
-    reloadLink.addEventListener("click", function (event) {
-        event.preventDefault();
-        window.location.reload();
-    });
-    function poll() {
-        fetch(root.dataset.snapshotUrl, {credentials: "same-origin", headers: {Accept: "application/json"}})
-            .then(function (response) {
-                return response.ok ? response.json() : null;
-            })
-            .then(function (state) {
-                if (!state) {
-                    return;
-                }
-                const isNewer = state.updated && state.updated !== root.dataset.updated;
-                if (isNewer && root.dataset.autoReload) {
-                    window.location.reload();
-                    return;
-                }
-                reloadLink.hidden = !isNewer;
-            })
-            .catch(function () {
-                // Ignore network errors, and try again on the next poll
-            })
-            .finally(function () {
-                window.setTimeout(poll, POLL_SECONDS * 1000);
-            });
-    }
-    window.setTimeout(poll, POLL_SECONDS * 1000);
 }());

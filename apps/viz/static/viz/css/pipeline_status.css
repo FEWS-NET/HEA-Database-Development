@@ -117,11 +117,6 @@
     color: var(--body-fg);
 }
 
-.pipeline-status__reload {
-    margin-left: 8px;
-    font-weight: 600;
-}
-
 .pipeline-status__section {
     margin-top: 24px;
 }

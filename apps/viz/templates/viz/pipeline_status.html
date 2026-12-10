@@ -7,6 +7,12 @@
 <link rel="stylesheet" href="{% static 'viz/css/pipeline_status.css' %}">
 {% endblock %}
 
+{% block extrahead %}
+{{ block.super }}
+{# Until the sensor has built the first snapshot, reload every minute, keeping the query string #}
+{% if not index %}<meta http-equiv="refresh" content="60">{% endif %}
+{% endblock %}
+
 {% block breadcrumbs %}
 <div class="breadcrumbs">
     <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
@@ -17,23 +23,19 @@
 {% endblock %}
 
 {% block content %}
-<div class="pipeline-status" id="pipeline-status"
-     data-snapshot-url="{{ snapshot_url }}"
-     data-updated="{% if index.updated %}{{ index.updated.isoformat }}{% endif %}"
-     data-auto-reload="{% if not index %}true{% endif %}">
+<div class="pipeline-status" id="pipeline-status">
 
     {# Snapshot freshness #}
     <div class="pipeline-status__banner{% if is_stale %} pipeline-status__banner--warning{% endif %}">
         <div>
             {% if index %}
-            {% blocktranslate with age=oldest_update|timesince:now %}Snapshot taken {{ age }} ago.{% endblocktranslate %}
+            {% blocktranslate with age=checked|timesince:now %}Status checked {{ age }} ago.{% endblocktranslate %}
             {% if is_stale %}
             <strong>{% translate 'The snapshot is out of date: check that the Dagster daemon and the pipeline_status_sensor are running.' %}</strong>
             {% endif %}
             {% else %}
-            {% blocktranslate %}There is no snapshot yet. The pipeline_status_sensor builds one within a minute, and this page reloads when it is ready.{% endblocktranslate %}
+            {% blocktranslate %}There is no snapshot yet. The pipeline_status_sensor builds one within a minute, and this page reloads every minute until it is ready.{% endblocktranslate %}
             {% endif %}
-            <a href="#" class="pipeline-status__reload" id="pipeline-status-reload" hidden>{% translate 'Newer data is available: reload' %}</a>
         </div>
     </div>
     {% for slug, error in index.errors.items %}

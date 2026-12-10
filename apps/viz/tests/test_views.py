@@ -1,3 +1,4 @@
+import datetime
 import pickle
 import tempfile
 from io import BytesIO
@@ -15,6 +16,7 @@ from baseline.tests.factories import LivelihoodZoneBaselineFactory
 from common.tests.factories import UserFactory
 from pipelines.partitions import bss_instances_partitions_def
 from viz.snapshots import write_index, write_snapshot
+from viz.views import get_asset_graph_svg
 
 LOCMEM_CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
 
@@ -161,9 +163,8 @@ class PipelineStatusViewTestCase(TestCase):
         Users without permission to access the Dagster UI cannot see the pipeline status.
         """
         self.client.force_login(self.user_without_permission)
-        for url in [reverse("viz:pipeline_status"), reverse("viz:pipeline_status_snapshot")]:
-            with self.subTest(url=url), self.assertLogs("django.request", level="WARNING"):
-                self.assertEqual(self.client.get(url).status_code, 403)
+        with self.assertLogs("django.request", level="WARNING"):
+            self.assertEqual(self.client.get(reverse("viz:pipeline_status")).status_code, 403)
 
     def test_pipeline_status_without_snapshot(self):
         """
@@ -174,7 +175,7 @@ class PipelineStatusViewTestCase(TestCase):
         response = self.get(pipeline=PIPELINE, partition=FAILED_PARTITION)
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "There is no snapshot yet")
-        self.assertContains(response, 'data-auto-reload="true"')
+        self.assertContains(response, '<meta http-equiv="refresh" content="60">', html=True)
         self.assertNotIn("snapshot", response.context)
 
     def test_pipeline_status(self):
@@ -198,7 +199,16 @@ class PipelineStatusViewTestCase(TestCase):
         )
         self.assertEqual(response.context["groups"], ["Mali", "Niger"])
         self.assertContains(response, '<label for="id_group">Country</label>', html=True)
-        self.assertNotContains(response, 'data-auto-reload="true"')
+        self.assertNotContains(response, 'http-equiv="refresh"')
+
+    def test_stale_warning(self):
+        """
+        The page warns that the sensor may not be running when it hasn't checked the snapshots recently.
+        """
+        warning = "The snapshot is out of date"
+        self.assertContains(self.get(), warning)
+        write_index({**INDEX, "updated": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        self.assertNotContains(self.get(), warning)
 
     def test_root_failure_chart_links_select_failed_partitions(self):
         """
@@ -269,6 +279,19 @@ class PipelineStatusViewTestCase(TestCase):
         self.assertContains(response, "<svg")
         self.assertContains(response, 'id="partition"')
 
+    def test_asset_graph_with_backslash_in_error(self):
+        """
+        An error message that ends in a backslash, which Graphviz treats as an escape character, doesn't break the graph.
+        """
+        svg = get_asset_graph_svg(
+            FAILED_PARTITION,
+            {"corrected_files": "Failed"},
+            {"corrected_files": []},
+            ["corrected_files"],
+            {"corrected_files": "corrected_files: ValueError: Invalid path C:\\"},
+        )
+        self.assertIn("Invalid path C:\\", svg)
+
     def test_pipeline_status_partition_not_found(self):
         """
         Partitions that don't exist return a 404.
@@ -287,15 +310,6 @@ class PipelineStatusViewTestCase(TestCase):
             response,
             f"{reverse('viz:pipeline_status')}?pipeline={PIPELINE}&partition=Niger%7ENE01%7E2021-01-01",
             status_code=301,
-        )
-
-    def test_snapshot_state(self):
-        """
-        The snapshot endpoint reports when the snapshots were updated, for the page to poll.
-        """
-        self.client.force_login(self.user)
-        self.assertEqual(
-            self.client.get(reverse("viz:pipeline_status_snapshot")).json(), {"updated": INDEX["updated"]}
         )
 
 

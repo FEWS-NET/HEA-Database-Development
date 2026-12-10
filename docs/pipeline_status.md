@@ -15,9 +15,12 @@ and to re-run a partition, it links to the Dagster UI.
 dagster_daemon ── pipeline_status_sensor, every 60 s ──┐
                     builds a snapshot when:            │   reads the Dagster instance (Postgres event log)
                     - there is no snapshot             ├─> writes JSON to Redis (Django default cache):
-                    - a run touching the pipeline      │     pipeline_status:index    overview of every pipeline
-                      started or finished              │     pipeline_status:<slug>   one snapshot per pipeline
-                    - the snapshot is over 15 min old  ┘
+                    - a run touching the pipeline      │     pipeline_status:index    overview of every pipeline,
+                      started or finished since the    │                              and when it was last checked
+                      snapshot was built               │     pipeline_status:<slug>   one snapshot per pipeline
+                    - partitions were added or deleted │
+                    - the pipeline definition changed  │
+                    - the snapshot is over 6 hours old ┘
 Browser ── Django view ── reads the JSON from Redis ──> overview, KPIs, charts, failures, heatmap, partition
                        └─ links ───────────────────────> Dagster UI, through the /pipelines/ proxy
 ```
@@ -36,7 +39,13 @@ Browser ── Django view ── reads the JSON from Redis ──> overview, KP
   what it refreshed and why, e.g. `Refreshed imported_baseline (2 run(s) updated) in 4.2s`. It is `RUNNING` by
   default. The daemon never evaluates a sensor concurrently with itself, so refreshes don't overlap. It reacts to runs
   starting and finishing rather than to materializations, because failures and runs in progress are not
-  materializations, and rebuilds every 15 minutes regardless, to pick up partitions added by `bss_instance_sensor`.
+  materializations. It also compares each snapshot's partitions with Dagster's, to pick up partitions that
+  `bss_instance_sensor` adds or deletes without a run. When nothing changes, an evaluation costs a few small queries
+  and only records the time of the check, so data that doesn't change for days isn't rebuilt every few minutes. A
+  rebuild every 6 hours is a safety net for changes without a run, such as wiped materializations.
+- **Evaluations stay inside Dagster's 60 s sensor timeout.** Snapshots are rebuilt oldest first, and no rebuild
+  starts after 30 s (`REFRESH_TIME_BUDGET`). The tick then says `deferred <pipeline>`, and the next evaluation
+  rebuilds it. This only works while a single rebuild takes less than about 30 s.
 - **Statuses** come from `DagsterInstance.get_status_by_partition`, one call per asset, which reads Dagster's own
   per-asset status cache.
 - **Errors** come from the failing run's `STEP_FAILURE` event, using the innermost cause without its module path,
@@ -77,7 +86,7 @@ automatically.
 
 | Area | Content |
 | --- | --- |
-| Banner | Snapshot age, a warning over 45 minutes, refresh errors. The page polls every 15 s and offers a reload link when newer data exists. While there is no snapshot yet it says so, and reloads by itself when the first one arrives, keeping the query string. |
+| Banner | When the sensor last checked the snapshots, a warning if that was over 10 minutes ago, refresh errors. The page doesn't update while it is open: reload it for newer data. While there is no snapshot yet it says so, and reloads every minute until the first one arrives, keeping the query string. |
 | Pipelines table | Partitions, a stacked status bar, failed count, % complete, latest run, last materialization of the terminal asset. |
 | Pipeline | Latest run and last materialization, links to the terminal asset's partitions and lineage in Dagster, KPI cards that filter by status, group and status filters. |
 | Root failures by asset | Failed partitions only. Clicking a bar lists the failed partitions that failed at that asset. |
@@ -92,7 +101,7 @@ automatically.
 | `pipelines/status.py` | Reads Dagster: pipeline discovery, status rules, errors, runs, building the JSON snapshots, deciding when to refresh. |
 | `pipelines/sensors.py` | `pipeline_status_sensor`. |
 | `apps/viz/snapshots.py` | No Dagster: the JSON format, cache keys and timings, status names, reading and writing the documents. |
-| `apps/viz/views.py`, `urls.py` | The page and the snapshot state endpoint, Dagster UI links. |
+| `apps/viz/views.py`, `urls.py` | The page and the Dagster UI links. |
 | `apps/viz/templates/viz/pipeline_status.html`, `includes/`, `static/viz/css/pipeline_status.css`, `static/viz/js/pipeline_status.js` | Template, styles and charts. |
 
 ## Operations
@@ -100,7 +109,8 @@ automatically.
 | Symptom | Check |
 | --- | --- |
 | "There is no snapshot yet" for more than a minute | `dagster_daemon` must be running, and `pipeline_status_sensor` must be on in Dagster › Automation. Its ticks show any error. |
-| Stale-snapshot warning | As above. The last snapshot stays in Redis for 24 hours. |
+| "The snapshot is out of date" warning | The sensor hasn't checked the snapshots for 10 minutes: as above. The last snapshot stays in Redis for 24 hours. |
+| Sensor ticks say `deferred` | Rebuilding the snapshots that changed took over 30 s, so the rest wait for the next evaluation. If a single rebuild takes over 30 s, evaluations risk Dagster's 60 s sensor timeout: set `DAGSTER_SENSOR_GRPC_TIMEOUT_SECONDS` for the daemon and code server, or make the rebuild cheaper. |
 | A refresh error under the banner | That pipeline failed to refresh and shows its previous snapshot. The sensor tick and the daemon log have the traceback. |
 | No asset graph in the partition section | The web server needs the Graphviz `dot` executable, which is installed in the application Docker image. |
 | Code change not visible | Restart `dagster_daemon` and `dagster_webserver`, which load the sensor code at startup. Increment `FORMAT_VERSION` in `viz/snapshots.py` if the JSON format changed. |

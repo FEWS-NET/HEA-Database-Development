@@ -24,6 +24,7 @@ Django app doesn't import Dagster.
 import datetime
 import logging
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -32,7 +33,6 @@ from dagster import (
     AssetRecordsFilter,
     DagsterEventType,
     DagsterInstance,
-    DagsterRun,
     PartitionsDefinition,
     RunRecord,
     RunsFilter,
@@ -60,9 +60,13 @@ PARTITION_TAG = "dagster/partition"
 # Maximum number of failed partitions per pipeline for which the snapshot includes the error, to bound refresh cost
 MAX_FAILURE_DETAILS = 500
 
-# Run update times may be stored truncated to whole seconds, so the search for updated runs overlaps the previous
-# sensor evaluation by this much, to avoid missing a run. A run in the overlap causes at most one extra refresh.
+# Run update times may be stored truncated to whole seconds, so runs updated up to this long before a snapshot was
+# built still cause a refresh, to avoid missing a run. A run in the overlap causes at most one extra refresh.
 RUN_UPDATE_OVERLAP = datetime.timedelta(seconds=2)
+
+# The sensor starts no more rebuilds after this long, so an evaluation stays inside Dagster's default 60 second sensor
+# timeout as long as one rebuild takes less than 30 seconds. Snapshots that weren't rebuilt are due at the next one.
+REFRESH_TIME_BUDGET = datetime.timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -280,12 +284,12 @@ def get_last_materialization(instance: DagsterInstance, asset_key: AssetKey) -> 
     }
 
 
-def get_runs_updated_since(instance: DagsterInstance, updated_after: datetime.datetime) -> list[DagsterRun]:
+def get_runs_updated_since(instance: DagsterInstance, updated_after: datetime.datetime) -> list[RunRecord]:
     """
-    Return the runs that were created, or changed status, after a datetime.
+    Return the records of the runs that were created, or changed status, after a datetime.
     """
-    records = instance.get_run_records(RunsFilter(updated_after=updated_after.astimezone(datetime.timezone.utc)))
-    return [record.dagster_run for record in records]
+    # Dagster drops the time zone from `updated_after` without converting it, so it must be in UTC
+    return instance.get_run_records(RunsFilter(updated_after=updated_after.astimezone(datetime.timezone.utc)))
 
 
 def get_step_key(asset_key: str) -> str:
@@ -420,61 +424,92 @@ def get_overview(snapshot: dict) -> dict:
 
 
 def get_pipelines_to_refresh(
-    instance: DagsterInstance,
-    pipelines: Iterable[MonitoredPipeline],
-    runs_updated_after: datetime.datetime | None,
-    now: datetime.datetime,
+    instance: DagsterInstance, pipelines: list[MonitoredPipeline], now: datetime.datetime
 ) -> dict[str, str]:
     """
-    Return the reason to refresh each pipeline whose snapshot needs rebuilding, by pipeline slug.
+    Return the reason to refresh each pipeline whose snapshot needs rebuilding, by slug, missing and oldest first.
 
-    A snapshot is rebuilt if it doesn't exist, if it is older than `MAX_SNAPSHOT_AGE`, or if a run that could have
-    materialized one of its assets started or finished after `runs_updated_after`, less `RUN_UPDATE_OVERLAP`. Runs
-    without an asset selection, e.g. runs of a whole job, are treated as affecting every pipeline.
+    A snapshot is rebuilt if it doesn't exist, if it is older than `MAX_SNAPSHOT_AGE`, if the pipeline's assets,
+    label or grouping have changed, if partitions have been added or deleted, e.g. by `bss_instance_sensor`, or if a
+    run that could have materialized one of its assets started or finished after the snapshot was built, less
+    `RUN_UPDATE_OVERLAP`. Runs without an asset selection, e.g. runs of a whole job, are treated as affecting every
+    pipeline. Each check is cheap, so the sensor runs them at every evaluation.
     """
     index = get_index() or {}
-    overviews = {overview["slug"]: overview for overview in index.get("pipelines", [])}
-    runs = get_runs_updated_since(instance, runs_updated_after - RUN_UPDATE_OVERLAP) if runs_updated_after else []
+    overviews = {overview["slug"] for overview in index.get("pipelines", [])}
+    snapshots = {pipeline.slug: get_snapshot(pipeline.slug) for pipeline in pipelines}
+    updated = {
+        slug: datetime.datetime.fromisoformat(snapshot["updated"])
+        for slug, snapshot in snapshots.items()
+        if snapshot and slug in overviews
+    }
+    runs = get_runs_updated_since(instance, min(updated.values()) - RUN_UPDATE_OVERLAP) if updated else []
     reasons = {}
-    for pipeline in pipelines:
-        overview = overviews.get(pipeline.slug)
-        if overview is None or get_snapshot(pipeline.slug) is None:
-            reasons[pipeline.slug] = "no snapshot"
-        elif now - datetime.datetime.fromisoformat(overview["updated"]) > MAX_SNAPSHOT_AGE:
-            reasons[pipeline.slug] = "snapshot expired"
+    # Missing snapshots first, then the oldest, so the time budget goes to the pipelines that have waited longest
+    for pipeline in sorted(
+        pipelines, key=lambda pipeline: (pipeline.slug in updated, updated.get(pipeline.slug, now))
+    ):
+        slug, snapshot = pipeline.slug, snapshots[pipeline.slug]
+        if slug not in updated:
+            reasons[slug] = "no snapshot"
+        elif now - updated[slug] > MAX_SNAPSHOT_AGE:
+            reasons[slug] = "snapshot expired"
+        elif (snapshot["label"], snapshot["group_label"], snapshot["dependencies"]) != (
+            pipeline.label,
+            pipeline.group_label,
+            pipeline.dependencies,
+        ):
+            reasons[slug] = "pipeline changed"
+        elif [partition["key"] for partition in snapshot["partitions"]] != pipeline.get_partition_keys(instance):
+            reasons[slug] = "partitions changed"
         else:
             asset_keys = set(pipeline.asset_keys)
-            changed_runs = [run for run in runs if not run.asset_selection or run.asset_selection & asset_keys]
+            changed_runs = [
+                record
+                for record in runs
+                if record.update_timestamp > updated[slug] - RUN_UPDATE_OVERLAP
+                and (not record.dagster_run.asset_selection or record.dagster_run.asset_selection & asset_keys)
+            ]
             if changed_runs:
-                reasons[pipeline.slug] = f"{len(changed_runs)} run(s) updated"
+                reasons[slug] = f"{len(changed_runs)} run(s) updated"
     return reasons
 
 
 def refresh_snapshots(
-    instance: DagsterInstance, pipelines: list[MonitoredPipeline], slugs: Iterable[str] | None = None
-) -> dict:
+    instance: DagsterInstance,
+    pipelines: list[MonitoredPipeline],
+    slugs: Iterable[str] | None = None,
+    time_budget: datetime.timedelta | None = None,
+) -> tuple[dict, list[str]]:
     """
-    Rebuild and cache the snapshots for the pipelines in `slugs`, or every pipeline, update the index and return it.
+    Rebuild and cache the snapshots for the pipelines in `slugs`, in that order, or all pipelines, and update the index.
+
+    Return the index and the slugs of the pipelines that were refreshed. No rebuild starts after `time_budget`, except
+    the first. The index records when the snapshots were last checked, so it is written even if nothing is rebuilt.
 
     A pipeline that fails to refresh keeps its previous snapshot, so one broken pipeline doesn't blank the dashboard,
     and the error is recorded in the index. Pipelines that are no longer monitored, or whose snapshot has expired
     from the cache, are dropped from the index.
     """
-    slugs = set(slugs) if slugs is not None else {pipeline.slug for pipeline in pipelines}
+    pipelines_by_slug = {pipeline.slug: pipeline for pipeline in pipelines}
     previous = get_index() or {}
     overviews = {overview["slug"]: overview for overview in previous.get("pipelines", [])}
-    errors = {slug: error for slug, error in previous.get("errors", {}).items() if slug not in slugs}
-    for pipeline in pipelines:
-        if pipeline.slug not in slugs:
-            continue
+    errors = {slug: error for slug, error in previous.get("errors", {}).items() if slug in pipelines_by_slug}
+    refreshed = []
+    start = time.monotonic()
+    for slug in pipelines_by_slug if slugs is None else slugs:
+        if refreshed and time_budget is not None and time.monotonic() - start > time_budget.total_seconds():
+            break
+        refreshed.append(slug)
         try:
-            snapshot = build_snapshot(instance, pipeline)
+            snapshot = build_snapshot(instance, pipelines_by_slug[slug])
         except Exception as e:
-            logger.exception("Failed to refresh the status snapshot for pipeline %s", pipeline.slug)
-            errors[pipeline.slug] = f"{type(e).__name__}: {e}"
+            logger.exception("Failed to refresh the status snapshot for pipeline %s", slug)
+            errors[slug] = f"{type(e).__name__}: {e}"
             continue
+        errors.pop(slug, None)
         write_snapshot(snapshot)
-        overviews[pipeline.slug] = get_overview(snapshot)
+        overviews[slug] = get_overview(snapshot)
     index = {
         "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "pipelines": [
@@ -485,4 +520,4 @@ def refresh_snapshots(
         "errors": errors,
     }
     write_index(index)
-    return index
+    return index, refreshed

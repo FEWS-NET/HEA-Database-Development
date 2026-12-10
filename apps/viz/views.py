@@ -21,10 +21,9 @@ import plotly.graph_objects as go
 from dagster import AssetKey, AssetRecordsFilter, DagsterInstance
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.core.paginator import Page, Paginator
-from django.http import Http404, HttpRequest, JsonResponse
+from django.http import Http404, HttpRequest
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
-from django.views import View
 from django.views.generic import TemplateView
 from openpyxl.utils import get_column_letter
 from plotly.utils import PlotlyJSONEncoder
@@ -298,7 +297,8 @@ def get_asset_graph_svg(
             penwidth="3" if asset_key in root_failures else "1",
             URL=get_dagster_asset_partition_url(asset_key, partition_key),
             target="_top",
-            tooltip=tooltips.get(asset_key, f"{asset_key}: {status}"),
+            # Escape backslashes in error messages, which Graphviz would treat as escape sequences
+            tooltip=graphviz.escape(tooltips.get(asset_key, f"{asset_key}: {status}")),
         )
     for asset_key, parents in dependencies.items():
         for parent in parents:
@@ -340,7 +340,7 @@ class PipelineStatusView(PipelineStatusMixin, TemplateView):
         now = datetime.datetime.now(datetime.timezone.utc)
         index = get_index()
         overviews = [get_overview_context(overview) for overview in index["pipelines"]] if index else []
-        oldest_update = min((overview["updated"] for overview in overviews), default=None)
+        checked = parse_datetime(index["updated"]) if index else None
 
         slug = self.request.GET.get("pipeline") or (overviews[0]["slug"] if len(overviews) == 1 else "")
         context.update(
@@ -348,14 +348,13 @@ class PipelineStatusView(PipelineStatusMixin, TemplateView):
                 "title": "Pipeline Status",
                 "index": index,
                 "now": now,
-                "oldest_update": oldest_update,
-                "is_stale": bool(oldest_update and now - oldest_update > STALE_SNAPSHOT_AGE),
+                "checked": checked,
+                "is_stale": bool(checked and now - checked > STALE_SNAPSHOT_AGE),
                 "pipelines": [
                     {"overview": overview, "url": get_page_url(self.request, pipeline=overview["slug"])}
                     for overview in overviews
                 ],
                 "selected_pipeline": slug,
-                "snapshot_url": reverse("viz:pipeline_status_snapshot"),
             }
         )
         # Until the sensor has built the first snapshot, show the page without the pipeline, keeping the query
@@ -524,19 +523,6 @@ class PipelineStatusView(PipelineStatusMixin, TemplateView):
                 {error_asset: f"{error_asset}: {partition['error']}"} if error_asset else None,
             ),
         }
-
-
-class PipelineStatusSnapshotView(PipelineStatusMixin, View):
-    """
-    Return when the snapshots were last updated, so the page can tell when newer data is available.
-    """
-
-    def get(self, request: HttpRequest) -> JsonResponse:
-        """
-        Return the update time of the index.
-        """
-        index = get_index()
-        return JsonResponse({"updated": index["updated"] if index else None})
 
 
 def get_bss_content(partition_key: str, corrected: bool) -> bytes | None:

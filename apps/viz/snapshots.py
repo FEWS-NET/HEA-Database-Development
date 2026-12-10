@@ -9,7 +9,7 @@ them, so the Django app never imports Dagster. The cache holds two kinds of JSON
 
     {
         "version": 1,
-        "updated": "2026-11-26T09:00:00+00:00",
+        "updated": "2026-11-26T09:00:00+00:00",                  # when the sensor last checked the snapshots
         "pipelines": [<overview>, ...],
         "errors": {"<slug>": "<error from the last failed refresh of that pipeline>"},
     }
@@ -65,12 +65,13 @@ INDEX_KEY = f"{CACHE_PREFIX}:index"
 # Snapshots outlive many missed refreshes, so the dashboard still shows the last known status if the sensor stops.
 CACHE_TIMEOUT = 24 * 60 * 60
 
-# Snapshots are rebuilt at least this often even without new runs, to pick up new or deleted partitions and runless
-# asset events.
-MAX_SNAPSHOT_AGE = datetime.timedelta(minutes=15)
+# Snapshots are rebuilt at least this often, as a safety net for changes that the sensor doesn't detect, such as wiped
+# materializations or runless asset events. It must be shorter than CACHE_TIMEOUT, so snapshots never expire.
+MAX_SNAPSHOT_AGE = datetime.timedelta(hours=6)
 
-# The dashboard warns that the sensor may not be running when the snapshot is older than this.
-STALE_SNAPSHOT_AGE = datetime.timedelta(minutes=45)
+# The sensor checks the snapshots every minute. The dashboard warns that the sensor may not be running when the
+# snapshot is older than this.
+STALE_SNAPSHOT_AGE = datetime.timedelta(minutes=10)
 
 
 class AssetStatus(StrEnum):
