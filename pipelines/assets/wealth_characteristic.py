@@ -672,6 +672,12 @@ def wealth_characteristic_instances(
             "",
         ]
     )
+    # Now that the Baseline Wealth Groups have been identified, drop the columns that have a Wealth Group Category
+    # but no Community name. These are unused template interview columns (e.g. SO03 'WB'!M:T for VP), or separator
+    # columns that repeat the Wealth Group Category. The loop above doesn't create any Wealth Group Characteristic
+    # Values for these columns, and if we kept them they would share the natural key of the Baseline Wealth Group
+    # (which also has a blank full_name) and create duplicate Wealth Groups.
+    wealth_group_df = wealth_group_df[wealth_group_df["full_name"] != ""]
     wealth_group_df = pd.concat(
         [
             wealth_group_df,
@@ -745,13 +751,33 @@ def wealth_characteristic_instances(
     summary_df.iloc[4, 0] = "income"
     summary_df.iloc[5, 0] = "expenditure"
 
+    # Find the Wealth Group for each column in the Data worksheet, keeping only the columns that identify a single
+    # Wealth Group, so that the merge with the wealth_group_df below doesn't create duplicate Wealth Groups.
+    # This drops unused template interview columns that have a Wealth Group Category in Row 3 but no Community
+    # name (e.g. SO03 'Data'!B:I for VP), which would otherwise all match the Baseline Wealth Group.
+    data_wealth_group_df = get_wealth_group_dataframe(summary_df, livelihood_zone_baseline, "Data", partition_key)
+    data_wealth_group_df = data_wealth_group_df[data_wealth_group_df["wealth_group_category"].notnull()]
+    is_community_column = data_wealth_group_df["full_name"] != ""
+    row_3_labels = summary_df.loc[3]
+    is_summary_column = ~is_community_column & data_wealth_group_df["bss_column"].map(
+        lambda column: not (
+            isinstance(row_3_labels.get(column), str)
+            and row_3_labels.get(column).strip()
+            and wealthgroupcategorylookup.get(row_3_labels.get(column))
+        )
+    )
+    data_wealth_group_df = pd.concat(
+        [
+            data_wealth_group_df[is_community_column],
+            data_wealth_group_df[is_summary_column].drop_duplicates(subset="wealth_group_category"),
+        ]
+    )
+
     # Now transpose the dataframe and then join it to the wealth groups so we can access
     # the real full_name and wealth_category
     summary_df = pd.merge(
         summary_df.set_index("A").transpose(),
-        get_wealth_group_dataframe(summary_df, livelihood_zone_baseline, "Data", partition_key).set_index(
-            "bss_column"
-        ),
+        data_wealth_group_df.set_index("bss_column"),
         left_index=True,
         right_index=True,
     )

@@ -121,6 +121,8 @@ class LivelihoodZoneBaselineFactory(factory.django.DjangoModelFactory):
     # Default to None so factory-created baselines are always valid regardless of as_of_date filter
     valid_from_date = None
     valid_to_date = None
+    # Published by default so factory-created baselines are visible to all users, including AnonymousUser
+    publication_date = factory.LazyAttribute(lambda o: o.reference_year_end_date + relativedelta(months=6))
     population_source = factory.Sequence(lambda n: f"population_source {n}")
     population_estimate = fuzzy.FuzzyInteger(500, 1000000)
     currency = factory.SubFactory(CurrencyFactory)

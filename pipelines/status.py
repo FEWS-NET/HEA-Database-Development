@@ -1,5 +1,5 @@
 """
-Status reporting for partitioned Dagster pipelines.
+Status reporting for partitioned Dagster pipelines, for the pipeline status dashboard.
 
 A pipeline is monitored by adding `pipeline_status` metadata to its terminal asset, for example:
 
@@ -15,52 +15,58 @@ the partition key before the first `group_separator`, e.g. the country for `Mali
 
 Dagster marks every asset downstream of a failed step as failed too, so the useful information for each
 partition is the root failure: the failed assets that do not have a failed parent.
+
+The `pipeline_status_sensor` uses this module to build a plain JSON snapshot of each pipeline and write it to the
+Django cache, in the format described in `viz.snapshots`. The dashboard views only read the snapshots, so the
+Django app doesn't import Dagster.
 """
 
 import datetime
-import os
+import logging
+import re
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from enum import StrEnum
-from urllib.parse import quote
 
-import pandas as pd
-from dagster import AssetKey, AssetRecordsFilter, DagsterInstance, PartitionsDefinition
+from dagster import (
+    AssetKey,
+    AssetRecordsFilter,
+    DagsterEventType,
+    DagsterInstance,
+    PartitionsDefinition,
+    RunRecord,
+    RunsFilter,
+)
 from dagster._core.definitions.assets.graph.base_asset_graph import BaseAssetGraph
+from dagster._utils.error import SerializableErrorInfo
+
+from viz.snapshots import (
+    MAX_SNAPSHOT_AGE,
+    AssetStatus,
+    PartitionStatus,
+    get_index,
+    get_snapshot,
+    write_index,
+    write_snapshot,
+)
+
+logger = logging.getLogger(__name__)
 
 METADATA_KEY = "pipeline_status"
 
+# Tag that Dagster sets on runs for a single partition
+PARTITION_TAG = "dagster/partition"
 
-class AssetStatus(StrEnum):
-    """
-    Status of a single asset partition, matching the statuses shown in the Dagster UI.
-    """
+# Maximum number of failed partitions per pipeline for which the snapshot includes the error, to bound refresh cost
+MAX_FAILURE_DETAILS = 500
 
-    MATERIALIZED = "Materialized"
-    FAILED = "Failed"
-    IN_PROGRESS = "In Progress"
-    MISSING = "Missing"
+# Run update times may be stored truncated to whole seconds, so runs updated up to this long before a snapshot was
+# built still cause a refresh, to avoid missing a run. A run in the overlap causes at most one extra refresh.
+RUN_UPDATE_OVERLAP = datetime.timedelta(seconds=2)
 
-
-class PartitionStatus(StrEnum):
-    """
-    Overall status of a partition across all the assets in the pipeline.
-    """
-
-    COMPLETE = "Complete"
-    FAILED = "Failed"
-    IN_PROGRESS = "In Progress"
-    INCOMPLETE = "Incomplete"
-    NOT_STARTED = "Not Started"
-
-
-# Colors from the Dagster UI light theme (accent-green, accent-red, accent-blue and core-gray200)
-STATUS_COLORS = {
-    AssetStatus.MATERIALIZED: "#2ECC81",
-    AssetStatus.FAILED: "#C72A1C",
-    AssetStatus.IN_PROGRESS: "#4F43DD",
-    AssetStatus.MISSING: "#C2C7D0",
-}
+# The sensor starts no more rebuilds after this long, so an evaluation stays inside Dagster's default 60 second sensor
+# timeout as long as one rebuild takes less than 30 seconds. Snapshots that weren't rebuilt are due at the next one.
+REFRESH_TIME_BUDGET = datetime.timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,7 @@ class MonitoredPipeline:
     @property
     def slug(self) -> str:
         """
-        Return an identifier for the pipeline that is safe to use as a single url path segment.
+        Return an identifier for the pipeline that is safe to use in a url.
         """
         return "__".join(self.terminal_asset_key.path)
 
@@ -128,7 +134,8 @@ def get_dependencies(asset_graph: BaseAssetGraph, asset_keys: Iterable[AssetKey]
     """
     Return the parents of each asset in `asset_keys`, restricted to parents that are also in `asset_keys`.
 
-    Keys and values are user strings, e.g. `corrected_files`, to match the status DataFrame.
+    Keys and values are user strings, e.g. `corrected_files`. The keys are in the same order as `asset_keys`, so
+    they are in dependency order when `asset_keys` is.
     """
     asset_keys = list(asset_keys)
     return {
@@ -175,31 +182,26 @@ def get_monitored_pipelines(asset_graph: BaseAssetGraph) -> list[MonitoredPipeli
     return sorted(pipelines, key=lambda pipeline: pipeline.label.casefold())
 
 
-def get_asset_status_dataframe(
-    instance: DagsterInstance, pipeline: MonitoredPipeline, partition_keys: list[str] | None = None
-) -> pd.DataFrame:
+def get_asset_statuses(
+    instance: DagsterInstance, pipeline: MonitoredPipeline, partition_keys: list[str]
+) -> dict[str, dict[str, AssetStatus]]:
     """
-    Return a DataFrame with one row per partition and asset, containing the latest status of that asset partition.
+    Return the latest status of every asset in the pipeline for each partition, by asset and then by partition.
 
-    Includes all the partitions for the pipeline unless a list of `partition_keys` is supplied.
-    Columns are `partition_key`, `group`, `asset_key` and `status`.
+    Dagster keeps a status cache for each asset, so this is one query per asset rather than per asset partition.
     """
-    if partition_keys is None:
-        partition_keys = pipeline.get_partition_keys(instance)
-    rows = []
+    statuses = {}
     for asset_key in pipeline.asset_keys:
-        statuses = instance.get_status_by_partition(asset_key, partition_keys, pipeline.partitions_def) or {}
-        for partition_key in partition_keys:
-            status = statuses.get(partition_key)
-            rows.append(
-                {
-                    "partition_key": partition_key,
-                    "group": pipeline.get_group(partition_key),
-                    "asset_key": asset_key.to_user_string(),
-                    "status": AssetStatus[status.value] if status else AssetStatus.MISSING,
-                }
+        asset_statuses = instance.get_status_by_partition(asset_key, partition_keys, pipeline.partitions_def) or {}
+        statuses[asset_key.to_user_string()] = {
+            partition_key: (
+                AssetStatus[asset_statuses[partition_key].value]
+                if asset_statuses.get(partition_key)
+                else AssetStatus.MISSING
             )
-    return pd.DataFrame(rows, columns=["partition_key", "group", "asset_key", "status"])
+            for partition_key in partition_keys
+        }
+    return statuses
 
 
 def get_root_failures(statuses: dict[str, AssetStatus], dependencies: dict[str, list[str]]) -> list[str]:
@@ -233,72 +235,289 @@ def get_partition_status(statuses: dict[str, AssetStatus], terminal_asset: str) 
     return PartitionStatus.INCOMPLETE
 
 
-def get_partition_summary_dataframe(status_df: pd.DataFrame, pipeline: MonitoredPipeline) -> pd.DataFrame:
+def to_iso(timestamp: float | None) -> str | None:
     """
-    Return a DataFrame with one row per partition summarizing the status of the pipeline for that partition.
+    Return a Unix timestamp from Dagster as an ISO 8601 string in UTC, or None.
+    """
+    return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc).isoformat() if timestamp else None
 
-    Columns are `partition_key`, `group`, `status`, `root_failures` and `materialized_count`.
+
+def get_run_details(record: RunRecord) -> dict:
     """
-    rows = []
-    for (partition_key, group), partition_df in status_df.groupby(["partition_key", "group"], sort=True):
-        statuses = dict(zip(partition_df["asset_key"], partition_df["status"]))
-        rows.append(
+    Return the dashboard details for a run record.
+    """
+    run = record.dagster_run
+    return {
+        "run_id": run.run_id,
+        "status": run.status.value,
+        "job_name": run.job_name,
+        "partition_key": run.tags.get(PARTITION_TAG),
+        "start_time": to_iso(record.start_time),
+        "end_time": to_iso(record.end_time),
+    }
+
+
+def get_latest_run(instance: DagsterInstance, asset_keys: Iterable[AssetKey]) -> dict | None:
+    """
+    Return the run that most recently started to materialize any of the assets, for any partition.
+    """
+    planned = [instance.get_latest_planned_materialization_info(asset_key) for asset_key in asset_keys]
+    planned = [info for info in planned if info]
+    if not planned:
+        return None
+    latest = max(planned, key=lambda info: info.storage_id)
+    records = instance.get_run_records(RunsFilter(run_ids=[latest.run_id]))
+    return get_run_details(records[0]) if records else None
+
+
+def get_last_materialization(instance: DagsterInstance, asset_key: AssetKey) -> dict | None:
+    """
+    Return the most recent materialization of an asset, for any partition.
+    """
+    records = instance.fetch_materializations(AssetRecordsFilter(asset_key=asset_key), limit=1).records
+    if not records:
+        return None
+    return {
+        "timestamp": to_iso(records[0].timestamp),
+        "run_id": records[0].run_id,
+        "partition_key": records[0].partition_key,
+    }
+
+
+def get_runs_updated_since(instance: DagsterInstance, updated_after: datetime.datetime) -> list[RunRecord]:
+    """
+    Return the records of the runs that were created, or changed status, after a datetime.
+    """
+    # Dagster drops the time zone from `updated_after` without converting it, so it must be in UTC
+    return instance.get_run_records(RunsFilter(updated_after=updated_after.astimezone(datetime.timezone.utc)))
+
+
+def get_step_key(asset_key: str) -> str:
+    """
+    Return the step key that materializes an asset, e.g. `daily__loaded` for `daily/loaded`.
+    """
+    return AssetKey.from_user_string(asset_key).to_python_identifier()
+
+
+def get_error_message(error: SerializableErrorInfo) -> str:
+    """
+    Return the message of the innermost cause of an error, without the module path of the exception class.
+
+    Dagster wraps exceptions raised by asset code in a generic "Error occurred while executing op" error, so the
+    innermost cause is the useful one.
+    """
+    while error.cause:
+        error = error.cause
+    return re.sub(r"^(?:\w+\.)+(?=\w+:)", "", error.message.strip())
+
+
+def get_run_errors(instance: DagsterInstance, run_id: str) -> dict[str | None, str]:
+    """
+    Return the error messages from a run, by step key, with the error for the run itself, if any, under None.
+
+    Runs that fail without a step failure, e.g. because they timed out or the run worker was lost, only have a
+    run-level error.
+    """
+    errors = {}
+    records = instance.get_records_for_run(
+        run_id, of_type={DagsterEventType.STEP_FAILURE, DagsterEventType.RUN_FAILURE}
+    ).records
+    for record in records:
+        event = record.event_log_entry.dagster_event
+        if event is None:
+            continue
+        if event.event_type == DagsterEventType.STEP_FAILURE:
+            error = event.step_failure_data.error if event.step_failure_data else None
+            if error:
+                errors[event.step_key] = get_error_message(error)
+        else:
+            error = getattr(event.event_specific_data, "error", None)
+            errors[None] = get_error_message(error) if error else (event.message or record.event_log_entry.message)
+    return errors
+
+
+def get_failure_details(
+    instance: DagsterInstance, partition_key: str, root_failures: list[str], run_errors: dict[str, dict]
+) -> tuple[str | None, str | None]:
+    """
+    Return the run id and error message for the first root failure of a partition that has a run.
+
+    The run is the latest run that attempted to materialize the root failure, so it contains the failure.
+    `run_errors` caches the errors for each run, because one run can contain the failures for several partitions.
+    """
+    for asset_key in root_failures:
+        planned = instance.get_latest_planned_materialization_info(AssetKey.from_user_string(asset_key), partition_key)
+        if not planned:
+            continue
+        if planned.run_id not in run_errors:
+            run_errors[planned.run_id] = get_run_errors(instance, planned.run_id)
+        errors = run_errors[planned.run_id]
+        return planned.run_id, errors.get(get_step_key(asset_key)) or errors.get(None)
+    return None, None
+
+
+def build_snapshot(instance: DagsterInstance, pipeline: MonitoredPipeline) -> dict:
+    """
+    Return a snapshot of the current status of every asset in the pipeline for every partition.
+
+    The snapshot is a plain JSON-compatible dict, in the format described in `viz.snapshots`. Only the first
+    `MAX_FAILURE_DETAILS` failed partitions include their error, to bound the cost of building the snapshot.
+    """
+    updated = datetime.datetime.now(datetime.timezone.utc)
+    partition_keys = pipeline.get_partition_keys(instance)
+    asset_statuses = get_asset_statuses(instance, pipeline, partition_keys)
+    assets = list(pipeline.dependencies)
+    partitions = []
+    run_errors = {}
+    failure_details_count = 0
+    for partition_key in partition_keys:
+        statuses = {asset_key: asset_statuses[asset_key][partition_key] for asset_key in assets}
+        status = get_partition_status(statuses, pipeline.terminal_asset)
+        root_failures = get_root_failures(statuses, pipeline.dependencies)
+        run_id, error = None, None
+        if status == PartitionStatus.FAILED and failure_details_count < MAX_FAILURE_DETAILS:
+            run_id, error = get_failure_details(instance, partition_key, root_failures, run_errors)
+            failure_details_count += 1
+        partitions.append(
             {
-                "partition_key": partition_key,
-                "group": group,
-                "status": get_partition_status(statuses, pipeline.terminal_asset),
-                "root_failures": get_root_failures(statuses, pipeline.dependencies),
-                "materialized_count": sum(status == AssetStatus.MATERIALIZED for status in statuses.values()),
+                "key": partition_key,
+                "group": pipeline.get_group(partition_key),
+                "status": str(status),
+                "asset_statuses": [str(statuses[asset_key]) for asset_key in assets],
+                "root_failures": root_failures,
+                "error": error,
+                "run_id": run_id,
             }
         )
-    return pd.DataFrame(rows, columns=["partition_key", "group", "status", "root_failures", "materialized_count"])
+    return {
+        "slug": pipeline.slug,
+        "label": pipeline.label,
+        "terminal_asset": pipeline.terminal_asset,
+        "group_label": pipeline.group_label,
+        "updated": updated.isoformat(),
+        "assets": assets,
+        "dependencies": pipeline.dependencies,
+        "latest_run": get_latest_run(instance, pipeline.asset_keys),
+        "last_materialization": get_last_materialization(instance, pipeline.terminal_asset_key),
+        "partitions": partitions,
+    }
 
 
-def get_asset_partition_details(
-    instance: DagsterInstance, pipeline: MonitoredPipeline, partition_key: str
-) -> dict[str, dict]:
+def get_overview(snapshot: dict) -> dict:
     """
-    Return the latest materialization and latest run for each asset in the pipeline for a single partition.
-
-    The latest planned run is the run that most recently attempted the asset, so for a failed asset it is the run
-    that contains the failure.
+    Return the summary of a snapshot for the overview of every pipeline.
     """
-    details = {}
-    for asset_key in pipeline.asset_keys:
-        records = instance.fetch_materializations(
-            AssetRecordsFilter(asset_key=asset_key, asset_partitions=[partition_key]), limit=1
-        ).records
-        planned = instance.get_latest_planned_materialization_info(asset_key, partition_key)
-        details[asset_key.to_user_string()] = {
-            "last_materialized": (
-                datetime.datetime.fromtimestamp(records[0].timestamp, tz=datetime.timezone.utc) if records else None
-            ),
-            "last_materialized_run_id": records[0].run_id if records else None,
-            "latest_run_id": planned.run_id if planned else None,
-        }
-    return details
+    status_counts = {str(status): 0 for status in PartitionStatus}
+    for partition in snapshot["partitions"]:
+        status_counts[partition["status"]] += 1
+    return {
+        "slug": snapshot["slug"],
+        "label": snapshot["label"],
+        "terminal_asset": snapshot["terminal_asset"],
+        "asset_count": len(snapshot["assets"]),
+        "partition_count": len(snapshot["partitions"]),
+        "status_counts": status_counts,
+        "latest_run": snapshot["latest_run"],
+        "last_materialization": snapshot["last_materialization"],
+        "updated": snapshot["updated"],
+    }
 
 
-def get_dagster_url(path: str) -> str:
+def get_pipelines_to_refresh(
+    instance: DagsterInstance, pipelines: list[MonitoredPipeline], now: datetime.datetime
+) -> dict[str, str]:
     """
-    Return the url for a page in the Dagster UI, served through the Django proxy.
+    Return the reason to refresh each pipeline whose snapshot needs rebuilding, by slug, missing and oldest first.
+
+    A snapshot is rebuilt if it doesn't exist, if it is older than `MAX_SNAPSHOT_AGE`, if the pipeline's assets,
+    label or grouping have changed, if partitions have been added or deleted, e.g. by `bss_instance_sensor`, or if a
+    run that could have materialized one of its assets started or finished after the snapshot was built, less
+    `RUN_UPDATE_OVERLAP`. Runs without an asset selection, e.g. runs of a whole job, are treated as affecting every
+    pipeline. Each check is cheap, so the sensor runs them at every evaluation.
     """
-    return f"/{os.environ.get('DAGSTER_WEBSERVER_PREFIX', 'pipelines')}/{path}"
+    index = get_index() or {}
+    overviews = {overview["slug"] for overview in index.get("pipelines", [])}
+    snapshots = {pipeline.slug: get_snapshot(pipeline.slug) for pipeline in pipelines}
+    updated = {
+        slug: datetime.datetime.fromisoformat(snapshot["updated"])
+        for slug, snapshot in snapshots.items()
+        if snapshot and slug in overviews
+    }
+    runs = get_runs_updated_since(instance, min(updated.values()) - RUN_UPDATE_OVERLAP) if updated else []
+    reasons = {}
+    # Missing snapshots first, then the oldest, so the time budget goes to the pipelines that have waited longest
+    for pipeline in sorted(
+        pipelines, key=lambda pipeline: (pipeline.slug in updated, updated.get(pipeline.slug, now))
+    ):
+        slug, snapshot = pipeline.slug, snapshots[pipeline.slug]
+        if slug not in updated:
+            reasons[slug] = "no snapshot"
+        elif now - updated[slug] > MAX_SNAPSHOT_AGE:
+            reasons[slug] = "snapshot expired"
+        elif (snapshot["label"], snapshot["group_label"], snapshot["dependencies"]) != (
+            pipeline.label,
+            pipeline.group_label,
+            pipeline.dependencies,
+        ):
+            reasons[slug] = "pipeline changed"
+        elif [partition["key"] for partition in snapshot["partitions"]] != pipeline.get_partition_keys(instance):
+            reasons[slug] = "partitions changed"
+        else:
+            asset_keys = set(pipeline.asset_keys)
+            changed_runs = [
+                record
+                for record in runs
+                if record.update_timestamp > updated[slug] - RUN_UPDATE_OVERLAP
+                and (not record.dagster_run.asset_selection or record.dagster_run.asset_selection & asset_keys)
+            ]
+            if changed_runs:
+                reasons[slug] = f"{len(changed_runs)} run(s) updated"
+    return reasons
 
 
-def get_dagster_asset_partition_url(asset_key: str, partition_key: str) -> str:
+def refresh_snapshots(
+    instance: DagsterInstance,
+    pipelines: list[MonitoredPipeline],
+    slugs: Iterable[str] | None = None,
+    time_budget: datetime.timedelta | None = None,
+) -> tuple[dict, list[str]]:
     """
-    Return the url for the partitions view of an asset in the Dagster UI, with the partition selected.
+    Rebuild and cache the snapshots for the pipelines in `slugs`, in that order, or all pipelines, and update the index.
 
-    `asset_key` is a user string, so prefixed asset keys like `drc_price/normalized` keep their `/` separators.
-    """
-    return get_dagster_url(
-        f"assets/{quote(asset_key, safe='/')}?view=partitions&partition={quote(partition_key, safe='')}"
-    )
+    Return the index and the slugs of the pipelines that were refreshed. No rebuild starts after `time_budget`, except
+    the first. The index records when the snapshots were last checked, so it is written even if nothing is rebuilt.
 
-
-def get_dagster_run_url(run_id: str) -> str:
+    A pipeline that fails to refresh keeps its previous snapshot, so one broken pipeline doesn't blank the dashboard,
+    and the error is recorded in the index. Pipelines that are no longer monitored, or whose snapshot has expired
+    from the cache, are dropped from the index.
     """
-    Return the url for a run in the Dagster UI.
-    """
-    return get_dagster_url(f"runs/{run_id}")
+    pipelines_by_slug = {pipeline.slug: pipeline for pipeline in pipelines}
+    previous = get_index() or {}
+    overviews = {overview["slug"]: overview for overview in previous.get("pipelines", [])}
+    errors = {slug: error for slug, error in previous.get("errors", {}).items() if slug in pipelines_by_slug}
+    refreshed = []
+    start = time.monotonic()
+    for slug in pipelines_by_slug if slugs is None else slugs:
+        if refreshed and time_budget is not None and time.monotonic() - start > time_budget.total_seconds():
+            break
+        refreshed.append(slug)
+        try:
+            snapshot = build_snapshot(instance, pipelines_by_slug[slug])
+        except Exception as e:
+            logger.exception("Failed to refresh the status snapshot for pipeline %s", slug)
+            errors[slug] = f"{type(e).__name__}: {e}"
+            continue
+        errors.pop(slug, None)
+        write_snapshot(snapshot)
+        overviews[slug] = get_overview(snapshot)
+    index = {
+        "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "pipelines": [
+            overviews[pipeline.slug]
+            for pipeline in pipelines
+            if pipeline.slug in overviews and get_snapshot(pipeline.slug) is not None
+        ],
+        "errors": errors,
+    }
+    write_index(index)
+    return index, refreshed

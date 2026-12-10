@@ -4,7 +4,7 @@ import json
 from rest_framework.reverse import reverse
 from rest_framework.test import APITestCase
 
-from common.tests.factories import CountryFactory
+from common.tests.factories import CountryFactory, UserFactory
 from metadata.models import (
     HazardCategory,
     LivelihoodSystem,
@@ -353,3 +353,23 @@ class LivelihoodSystemViewSetTestCase(APITestCase):
         result = json.loads(response.content.decode("utf-8"))
         self.assertEqual(len(result), 1)
         self.assertEqual(self.livelihood_system_with_groups.name, result[0]["name"])
+
+    def test_filters_ignore_unpublished_baselines(self):
+        """
+        Test that the filters only match a livelihood system through baselines the user may see.
+
+        Otherwise a livelihood system that only appears in unpublished baselines appears in the public lists.
+        """
+        module = importlib.import_module("baseline.tests.factories")
+        module.WealthGroupFactory(
+            livelihood_zone_baseline__primary_livelihood_system=self.livelihood_system_without_groups,
+            livelihood_zone_baseline__livelihood_zone__country=self.country_b,
+            livelihood_zone_baseline__publication_date=None,
+        )
+        # Anonymous users can't see the baseline, superusers can
+        for user, expected in ((None, False), (UserFactory(), True)):
+            self.client.force_authenticate(user=user)
+            for filter_data in ({"has_wealthgroups": "true"}, {"country": self.country_b.iso3166a2}):
+                with self.subTest(user=user, filter_data=filter_data):
+                    codes = [r["code"] for r in self.client.get(self.url, filter_data).json()]
+                    self.assertEqual(self.livelihood_system_without_groups.code in codes, expected)

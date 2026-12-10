@@ -8,11 +8,12 @@ import numbers
 
 from binary_database_files.models import File
 from django.conf import settings
+from django.contrib.auth.models import Group
 from django.contrib.gis.db import models
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
-from django.core.validators import MaxValueValidator, MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db.models import (
     Case,
     Count,
@@ -94,6 +95,13 @@ class SourceOrganization(common_models.Model):
     name = common_models.NameField(max_length=200, unique=True)
     full_name = common_models.NameField(verbose_name=_("full name"), max_length=300, unique=True)
     description = common_models.DescriptionField()
+    preview_groups = models.ManyToManyField(
+        Group,
+        blank=True,
+        related_name="preview_source_organizations",
+        verbose_name=_("Preview Groups"),
+        help_text=_("Groups that can see this organization's baselines before their publication date"),
+    )
 
     objects = SourceOrganizationManager()
 
@@ -149,9 +157,18 @@ class LivelihoodZone(common_models.Model):
     so that we can distinguish, for example, between NG01-2012 and NG01-2017.
     """
 
+    RESERVED_CODE_CHARACTER = "~"
+
     code = models.CharField(
         max_length=25,
         primary_key=True,
+        validators=[
+            RegexValidator(
+                regex=RESERVED_CODE_CHARACTER,
+                inverse_match=True,
+                message=_("~ is a reserved character and cannot be used in a code. Use - instead, e.g. MG16-2025."),
+            )
+        ],
         verbose_name=_("code"),
         help_text=_("Primary identifier for the Livelihood Zone"),
     )
@@ -215,10 +232,46 @@ class LivelihoodZone(common_models.Model):
         identifier = ["code"]
 
 
+# Grants access to all unpublished baselines, see LivelihoodZoneBaselineQuerySet.for_user
+VIEW_UNPUBLISHED_PERMISSION = "baseline.view_unpublished_livelihoodzonebaseline"
+
+
 class LivelihoodZoneBaselineQuerySet(models.QuerySet):
     """
     QuerySet for LivelihoodZoneBaseline that provides temporal filtering methods.
     """
+
+    def published(self):
+        """
+        Return the baselines that have been published, i.e. that have a publication date of today or earlier.
+        """
+        return self.filter(publication_date__lte=datetime.datetime.now(datetime.timezone.utc).date())
+
+    def for_user(self, user):
+        """
+        Return only the baselines this user may see.
+
+        That is the published ones, plus unpublished ones granted globally by the
+        `baseline.view_unpublished_livelihoodzonebaseline` permission, or through a preview group for the baseline
+        or for its source organization.
+        """
+        if user.has_perm(VIEW_UNPUBLISHED_PERMISSION):
+            return self
+        visible = Q(publication_date__lte=datetime.datetime.now(datetime.timezone.utc).date())
+        if user.is_authenticated:
+            visible |= Q(preview_groups__user=user) | Q(source_organization__preview_groups__user=user)
+        # The subquery avoids the duplicate rows that filtering on the many-to-many relationships would create
+        return self.filter(pk__in=self.model.objects.filter(visible).values("pk"))
+
+    def has_unpublished_for_user(self, user) -> bool:
+        """
+        Return True if this user can see any baseline that has not been published yet.
+
+        When it returns False, the user sees the same baselines as an anonymous user, so their API responses can be
+        cached and shared.
+        """
+        published = self.published().values("pk")
+        return self.for_user(user).exclude(pk__in=published).exists()
 
     def with_baseline_average_household_size(self):
         """
@@ -442,6 +495,13 @@ class LivelihoodZoneBaseline(common_models.Model):
         blank=True,
         verbose_name=_("Publication Date"),
         help_text=_("The day that the baseline was published"),
+    )
+    preview_groups = models.ManyToManyField(
+        Group,
+        blank=True,
+        related_name="preview_livelihood_zone_baselines",
+        verbose_name=_("Preview Groups"),
+        help_text=_("Groups that can see this baseline before its publication date"),
     )
     # Although different organizations may choose to use alternate sources of
     # population data when conducting outcome analysis, it is common for the
@@ -693,6 +753,12 @@ class LivelihoodZoneBaseline(common_models.Model):
     class Meta:
         verbose_name = _("Livelihood Zone Baseline")
         verbose_name_plural = _("Livelihood Zone Baselines")
+        permissions = [
+            (
+                "view_unpublished_livelihoodzonebaseline",
+                _("Can view unpublished Livelihood Zone Baselines and their related data"),
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=("livelihood_zone", "reference_year_end_date"),
