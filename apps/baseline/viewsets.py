@@ -48,7 +48,7 @@ from common.models import ClassifiedProduct
 from common.viewsets import AggregatingViewSet, ApiOnlyPagination, BaseModelViewSet
 from metadata.models import LivelihoodStrategyType, WealthGroupCategory
 
-from .mixins import VisibleBaselineMixin
+from .mixins import LivelihoodZoneSearchMixin, VisibleBaselineMixin
 from .models import (
     BaselineLivelihoodActivity,
     BaselineSeasonalActivityOccurrence,
@@ -1234,7 +1234,7 @@ class LivelihoodStrategyFilterSet(filters.FilterSet):
     cpc = UpperCaseFilter("product__cpc", lookup_expr="startswith", label="Product code (CPC)")
 
 
-class LivelihoodStrategyViewSet(VisibleBaselineMixin, BaseModelViewSet):
+class LivelihoodStrategyViewSet(LivelihoodZoneSearchMixin, VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows livelihood strategies to be viewed or edited.
     """
@@ -1338,7 +1338,7 @@ class KeyParameterFilterSet(filters.FilterSet):
         ]
 
 
-class KeyParameterViewSet(VisibleBaselineMixin, BaseModelViewSet):
+class KeyParameterViewSet(LivelihoodZoneSearchMixin, VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows key parameters to be viewed or edited.
     """
@@ -1362,6 +1362,7 @@ class KeyParameterViewSet(VisibleBaselineMixin, BaseModelViewSet):
         "livelihood_strategy__additional_identifier",
     ]
     ordering_fields = ordering
+    livelihood_zone_search_field = "livelihood_strategy__livelihood_zone_baseline__livelihood_zone"
     search_fields = [
         "livelihood_strategy__additional_identifier",
         "livelihood_strategy__livelihood_zone_baseline__livelihood_zone__code",
@@ -1456,7 +1457,7 @@ class LivelihoodActivityFilterSet(filters.FilterSet):
     )
 
 
-class LivelihoodActivityViewSet(VisibleBaselineMixin, BaseModelViewSet):
+class LivelihoodActivityViewSet(LivelihoodZoneSearchMixin, VisibleBaselineMixin, BaseModelViewSet):
     """
     API endpoint that allows livelihood activities to be viewed or edited.
     """

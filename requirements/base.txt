@@ -7,7 +7,7 @@ dagster_aws==0.29.3
 dagster-pipes==1.13.3
 dagster-postgres==0.29.3
 dagster-webserver==1.13.3
-Django==5.2.18
+Django==5.2.19
 django-binary-database-files==1.0.18
 django-cors-headers==4.9.0
 django-cte==4.0.0
@@ -18,7 +18,7 @@ django-filter==23.5
 django_model_utils==4.4.0
 django-revproxy==0.13.0
 django-treebeard==4.7.1
-djangorestframework==3.17.2
+djangorestframework==3.18.3
 djangorestframework-gis==1.3.0
 djangorestframework-xml==2.0.0
 docutils

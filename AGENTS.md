@@ -70,7 +70,8 @@ These commands are expected during normal development and usually do not require
 - All work for this repository should be in tickets in the HEA space in the fewsnet.atlassian.net Jira instance.
 - Jira tickets should be moved to In Progress status once work on them begins.
 - Work should be carried out in feature branches with a branch name that begins with the ticket, for example `HEA-999/Improved_admin_screens`.
-- Commit messages should end with `- see <Jira ticket reference>`, e.g. `Better KPI stat for home page - see HEA-999`.
+- The first line of a commit message should end with `- see <Jira ticket reference>`, e.g. `Better KPI stat for home page - see HEA-999`.
+- If a coding agent was used to assist with development, then the final line of the commit message references the agent, e.g. `Assisted-by: Claude Opus 5.5`. All commits are the responsibility of the developer who commits them, so a line such as `Co-Authored-By` is not appropriate.
 
 ## Translations
 

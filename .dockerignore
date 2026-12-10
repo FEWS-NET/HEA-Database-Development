@@ -60,6 +60,7 @@ reports/
 # Compiled Assets and Media
 assets/
 jupyter/
+**/node_modules/
 media/
 
 # External components

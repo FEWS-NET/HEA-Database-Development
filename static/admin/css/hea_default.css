@@ -1968,6 +1968,65 @@ DRF Custom Styles
 .drf-user-tools li{
     list-style: none !important;
 }
+
+/* Logout is a POST form; render its button like the neighbouring links */
+.drf-user-tools #logout-form {
+    display: inline;
+    margin: 0;
+    padding: 0;
+}
+
+.drf-user-tools #logout-form button {
+    background: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    color: var(--link-fg);
+    cursor: pointer;
+}
+
+.drf-user-tools #logout-form button:focus, .drf-user-tools #logout-form button:hover {
+    color: var(--secondary);
+    text-decoration: underline;
+}
+/* Browsable API login page */
+.drf-login-body {
+    background-color: #FAFAFA;
+}
+
+.drf-login-well {
+    width: 400px;
+    max-width: 90%;
+    margin: 100px auto 0;
+    padding: 30px;
+    background-color: var(--body-bg);
+    border: 1px solid var(--hairline-color);
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.drf-login-title {
+    margin: 0 0 20px;
+    text-align: center;
+    font-size: 20px;
+    font-weight: 600;
+}
+
+.drf-login-well input.form-control {
+    width: 100%;
+    height: 36px;
+    margin: 0;
+    font-size: 14px;
+}
+
+.drf-login-well input[type=submit] {
+    width: 100%;
+    height: 36px;
+}
+
 .drf-breadcrumb{
     margin-left: 15%;
     background-color: #FAFAFA;
@@ -2203,4 +2262,9 @@ input[type=search]::-webkit-search-cancel-button{
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
+}
+
+/* --primary is light green in this theme, so autocomplete options highlighted with it need dark text, not white */
+.select2-container--admin-autocomplete {
+    --primary-fg: var(--body-fg);
 }
