@@ -824,6 +824,27 @@
         "product_id": "aubergine",
         "attribute": "quantity_sold"
     },
+    "Tomate: quantité vendu": {
+        "is_start": true,
+        "product_id": "tomate",
+        "attribute": "quantity_sold"
+    },
+    "Mais saison 1: quantité vendue": {
+        "is_start": true,
+        "product_id": "mais",
+        "season": "saison 1",
+        "attribute": "quantity_sold"
+    },
+    "Okra: quantity sold": {
+        "is_start": true,
+        "product_id": "okra",
+        "attribute": "quantity_sold"
+    },
+    "Autre: quantité vendue": {
+        "is_start": true,
+        "product_id": "quantité vendue",
+        "attribute": "activity_notes"
+    },
     "quantité vendue(coton)": {
         "is_start": true,
         "product_id": "coton",
@@ -889,6 +910,11 @@
     "Maïs : nom du mesure": {
         "is_start": true,
         "product_id": "maïs",
+        "attribute": "name_of_local_measure"
+    },
+    "Thé: unité": {
+        "is_start": true,
+        "product_id": "thé",
         "attribute": "name_of_local_measure"
     },
     "mil: nom unité de mesure": {
@@ -991,6 +1017,10 @@
         "is_start": true,
         "product_id": "maize"
     },
+    "AUTRES ACHATS :": {
+        "strategy_type": "OtherPurchase",
+        "is_start": true
+    },
     "AUTRE ACHAT": {
         "strategy_type": "OtherPurchase",
         "is_start": true
@@ -1028,7 +1058,10 @@
         "attribute": "months_per_year"
     },
     "prix par unité": {
-        "attribute": "payment_per_time"
+        "attribute": "price"
+    },
+    "prix/unité": {
+        "attribute": "price"
     },
     "coût par mesure": {
         "attribute": "price"
@@ -1153,6 +1186,9 @@
     },
     "nbr de mois": {
         "attribute": "months_per_year"
+    },
+    "nb d'unités par an": {
+        "attribute": "times_per_year"
     },
     "Nbr de fois / an": {
         "attribute": "times_per_year"

@@ -110,7 +110,7 @@
         null
     ],
     [
-        "(?:other purchases?|autres? achats?|achats?):?",
+        "(?:other purchases?|autres? achats?|achats?) ?:?",
         "OtherPurchase",
         true,
         null
@@ -332,10 +332,10 @@
         "payment_per_time"
     ],
     [
-        "(?:prix par unité)",
+        "prix(?: par | ?/ ?)unité",
         null,
         false,
-        "payment_per_time"
+        "price"
     ],
     [
         "dépense",
@@ -350,7 +350,7 @@
         "expenditure"
     ],
     [
-        "{nbr_pattern} (?:de |d')?(?:fois|envois)(?: ?/ ?| par )an(?:née)?",
+        "{nbr_pattern} (?:de |d')?(?:fois|envois|unités)(?: ?/ ?| par )an(?:née)?",
         null,
         false,
         "times_per_year"
@@ -488,7 +488,7 @@
         "percentage_sold_slaughtered"
     ],
     [
-        "(?:vente (?:des? |d')?)?(?P<product_id>cultures? verte?s?)(?: en [eé]pis)?{separator_pattern} (?:{nbr_pattern} )?(?:{quantity_sold_pattern}|quantity sold)",
+        "(?:vente (?:des? |d')?)?(?P<product_id>cultures? verte?s?)(?: en [eé]pis)?{separator_pattern} (?:{nbr_pattern} )?{quantity_sold_pattern}",
         null,
         true,
         "quantity_sold"
@@ -876,6 +876,18 @@
         null,
         true,
         "quantity_sold"
+    ],
+    [
+        "(?!autres? *[:-]){product_season_pattern}{separator_pattern} {quantity_sold_pattern}",
+        null,
+        true,
+        "quantity_sold"
+    ],
+    [
+        "(?!autres? *[:-]){product_season_pattern}{separator_pattern} unité",
+        null,
+        true,
+        "name_of_local_measure"
     ],
     [
         "(?:autre)?{separator_pattern}vente (?:de |d')?{product_season_pattern}",
