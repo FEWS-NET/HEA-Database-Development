@@ -116,7 +116,7 @@
         null
     ],
     [
-        "other purchases?: {product_season_pattern}",
+        "other purchases?(?: \\d)?: {product_season_pattern}",
         "OtherPurchase",
         true,
         null
@@ -128,7 +128,7 @@
         "quantity_sold"
     ],
     [
-        "(?:price \\(cash\\)|prix \\(cash\\)|prix \\(fcfa\\))",
+        "(?:price \\(cash\\)|prix(?: \\(cash\\)| \\(fcfa\\))?)",
         null,
         false,
         "price"
@@ -186,6 +186,16 @@
         null,
         false,
         "quantity_produced_or_purchased"
+    ],
+    [
+        "quantité \\(nb\\)",
+        null,
+        false,
+        {
+            "attribute": "quantity_produced_or_purchased",
+            "unit_of_measure_id": "ea",
+            "notes": "Recognize 'quantité (nb)', where the values are a count of items, such as prepared meals."
+        }
     ],
     [
         "(?:no. times per month|no. meas per month)",
@@ -554,6 +564,12 @@
         "activity_notes"
     ],
     [
+        "other cashcrop: (?!kg |quantity )\\(?{product_season_pattern}\\)?",
+        null,
+        true,
+        "activity_notes"
+    ],
+    [
         "{product_season_pattern}: {unit_of_measure_pattern}? sold",
         null,
         true,
@@ -644,7 +660,7 @@
         "lactation_days"
     ],
     [
-        "prodn laitière/animal/jour - moyenne \\({unit_of_measure_pattern}\\)",
+        "prod(?:n|uction) laitière/animal/jour - moyenne \\({unit_of_measure_pattern}\\)",
         null,
         false,
         "daily_production"
@@ -734,7 +750,7 @@
         "carcass_weight"
     ],
     [
-        "autre (?:culture de rente|culture|cereale|céréale/légumineuse|céréale? principal|légumineuse)?{separator_pattern} \\(?{product_season_pattern}\\)?{separator_pattern} {unit_of_measure_pattern} produit(?:es?|s)?",
+        "autre (?:culture de rente|culture|cereale|céréale/légumineuse|céréale? principal|légumineuse)?{separator_pattern}\\(?{product_season_pattern}\\)?{separator_pattern} {unit_of_measure_pattern} produit(?:es?|s)?",
         null,
         true,
         "quantity_produced"
@@ -818,7 +834,7 @@
         "number_of_local_measures"
     ],
     [
-        "autre culture{separator_pattern} \\(?{product_season_pattern}\\)?(?: type)?",
+        "autre culture{separator_pattern}\\(?{product_season_pattern}\\)?(?: type)?",
         null,
         true,
         "activity_notes"
@@ -830,19 +846,19 @@
         "activity_notes"
     ],
     [
-        "(?:autre )?culture de rente(?: principale)?{separator_pattern} \\(?(?P<product_id>[a-z][a-z',/ \\>\\-\\(\\)]+?)\\)?{separator_pattern} ?{unit_of_measure_pattern}? {quantity_sold_pattern}",
+        "(?:autre )?culture de rente(?: principale)?{separator_pattern}\\(?{product_pattern}\\)?{separator_pattern} ?{unit_of_measure_pattern}? {quantity_sold_pattern}",
         null,
         true,
         "quantity_sold"
     ],
     [
-        "(?:autre )?culture de rente(?: principale)?{separator_pattern} {unit_of_measure_pattern}? {quantity_sold_pattern}{separator_pattern} ?\\(? ?(?P<product_id>[a-z][a-z',/ \\>\\-\\(\\)]+?) ?\\)?",
+        "(?:autre )?culture de rente(?: principale)?{separator_pattern} {unit_of_measure_pattern}? {quantity_sold_pattern}{separator_pattern} ?\\(? ?{product_pattern} ?\\)?",
         null,
         true,
         "quantity_sold"
     ],
     [
-        "(?:autre )?culture de rente(?: principale)?{separator_pattern} {unit_of_measure_pattern} \\(?(?P<product_id>[a-z][a-z',/ \\>\\-\\(\\)]+?)\\)?",
+        "(?:autre )?culture de rente(?: principale)?{separator_pattern} {unit_of_measure_pattern} \\(?{product_pattern}\\)?",
         null,
         true,
         "quantity_sold"
@@ -867,6 +883,12 @@
     ],
     [
         "(?:vente de |vente )?{product_season_pattern}{separator_pattern} {unit_of_measure_pattern} {quantity_sold_pattern}",
+        null,
+        true,
+        "quantity_sold"
+    ],
+    [
+        "main cash ?crop{separator_pattern}{product_season_pattern}{separator_pattern} {unit_of_measure_pattern} {quantity_sold_pattern}",
         null,
         true,
         "quantity_sold"

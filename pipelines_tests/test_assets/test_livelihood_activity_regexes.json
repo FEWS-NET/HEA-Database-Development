@@ -486,6 +486,10 @@
         "unit_of_measure_id": "litres",
         "attribute": "daily_production"
     },
+    "production laitière/animal/jour - moyenne (litres)": {
+        "unit_of_measure_id": "litres",
+        "attribute": "daily_production"
+    },
     "production totale (litres)": {
         "unit_of_measure_id": "litres",
         "attribute": "quantity_produced"
@@ -581,6 +585,59 @@
     },
     "prix (fcfa)": {
         "attribute": "price"
+    },
+    "prix": {
+        "attribute": "price"
+    },
+    "quantité (nb)": {
+        "unit_of_measure_id": "ea",
+        "attribute": "quantity_produced_or_purchased"
+    },
+    "Autre culture de rente:Anacarde kg vendus": {
+        "is_start": true,
+        "product_id": "anacarde",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
+    },
+    "Autre céréal principal:Mais kg produit": {
+        "is_start": true,
+        "product_id": "mais",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_produced"
+    },
+    "Autre culture:Gombo type": {
+        "is_start": true,
+        "product_id": "gombo",
+        "attribute": "activity_notes"
+    },
+    "Viande de bœuf: quantité (kg)": {
+        "is_start": true,
+        "product_id": "viande de bœuf",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_produced_or_purchased"
+    },
+    "Autre culture de rente: Feuille de Niébé: kg vendus": {
+        "is_start": true,
+        "product_id": "feuille de niébé",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
+    },
+    "Other cashcrop: lemon": {
+        "is_start": true,
+        "product_id": "lemon",
+        "attribute": "activity_notes"
+    },
+    "Other cashcrop: kg sold": {
+        "is_start": true,
+        "product_id": "other cashcrop",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
+    },
+    "Main cashcrop:Cocoa kg sold": {
+        "is_start": true,
+        "product_id": "cocoa",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
     },
     "diminution gros bétail (% vendus/abattu)": {
         "product_id": "gros bétail",
@@ -998,6 +1055,11 @@
         "product_id": "bananas"
     },
     "other purchase: dried fish": {
+        "strategy_type": "OtherPurchase",
+        "is_start": true,
+        "product_id": "dried fish"
+    },
+    "Other purchase 2: Dried fish": {
         "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "dried fish"

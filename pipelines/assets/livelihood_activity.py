@@ -527,8 +527,12 @@ def get_livelihood_activity_regexes() -> list:
     unit_of_measure_labels = UnitOfMeasureLookup().prepare_lookup_df()["lookup_key"]
     unit_of_measure_pattern = r"(?P<unit_of_measure_id>" + "|".join(unit_of_measure_labels.map(re.escape)) + ")"
 
-    product_pattern = r"(?P<product_id>[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)"
+    # œ is outside à-ÿ, but is used in French product names, e.g. 'viande de bœuf'
+    product_pattern = r"(?P<product_id>[a-zà-ÿœ][a-zà-ÿœ1-9',/ \.\>\-\(\)]+?)"
     season_pattern = r"(?P<season>season [123abc]|saison [123abc]|[123][a-z] season|[123][a-zà-ÿ] saison|r[eé]colte principale|principale r[eé]colte|gu|deyr+?)"
+    # The separator pattern matches optional spaces, an optional colon or hyphen, and optional spaces again.
+    # I.e. all the components are optional and the pattern will match even if there are no spaces, colons, or hyphens.
+    # This is deliberate and many of the regexes rely on this flexibility to match various formats in the source data.
     separator_pattern = r" *[:-]? *"
 
     placeholder_patterns = {
