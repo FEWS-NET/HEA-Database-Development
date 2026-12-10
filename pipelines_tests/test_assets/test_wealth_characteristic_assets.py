@@ -350,12 +350,13 @@ class WealthCharacteristicInstancesTestCase(TestCase):
         """
         A Baseline Wealth Group without a numeric Summary value gets a 0, if another Baseline Wealth Group has one.
         A Baseline Wealth Group without any Summary values was never completed in the BSS, so it doesn't get 0 values.
+        That includes a Wealth Group with only a household size, which is often filled in from the wealth breakdown.
         """
         livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
         WealthGroupCategoryFactory(code="VP", name_en="Very Poor", aliases=["vp"])
         WealthGroupCategoryFactory(code="P", name_en="Poor", aliases=["p"])
         WealthGroupCategoryFactory(code="M", name_en="Middle", aliases=["m"])
-        for code in ["cattle", "goats", "household size"]:
+        for code in ["cattle", "goats", "household size", "sheep"]:
             WealthCharacteristicFactory(
                 code=code,
                 variable_type=WealthCharacteristic.VariableType.NUM,
@@ -404,17 +405,18 @@ class WealthCharacteristicInstancesTestCase(TestCase):
             ),
         ]
 
-        labels = ["number of cattle", "number of goats", "number of household size"]
+        labels = ["number of cattle", "number of goats", "number of household size", "number of sheep"]
         wealth_characteristic_dataframe = pd.DataFrame(
             {
                 "A": ["", "", ""] + [label for label in labels for _ in range(3)],
-                "B": ["", "", ""] + ["VP", "P", "M"] * 3,
-                "C": ["", "", "", 3, "", "", 0, "", "", 5, "", ""],
-                "D": ["", "", "", "", "", "", "", 0, "", "", 6, ""],
-                "E": ["", "", "", "", "", "", "", "", "", "", "", ""],  # M was never completed
-                "F": ["", "", "", 3, "", "", 0, " ", "", 5, 6, ""],  # Only VP has a Summary value for cattle
-                "G": ["", "", "", 2, "", "", "", "", "", "", "", ""],
-                "H": ["", "", "", 4, "", "", "", "", "", "", "", ""],
+                "B": ["", "", ""] + ["VP", "P", "M"] * 4,
+                "C": ["", "", "", 3, "", "", 0, "", "", 5, "", "", "", "", ""],
+                "D": ["", "", "", "", "", "", "", 0, "", "", 6, "", "", "", ""],
+                "E": ["", "", "", "", "", "", "", "", "", "", "", "", "", "", ""],  # M was never completed
+                # Only VP has a Summary value for cattle, only P has one for sheep, and M only has a household size
+                "F": ["", "", "", 3, "", "", 0, " ", "", 5, 6, 7, "", 2, ""],
+                "G": ["", "", "", 2, "", "", "", "", "", "", "", "", "", "", ""],
+                "H": ["", "", "", 4, "", "", "", "", "", "", "", "", "", "", ""],
             }
         )
         livelihood_summary_dataframe = pd.DataFrame(
@@ -441,16 +443,20 @@ class WealthCharacteristicInstancesTestCase(TestCase):
             for value in output.value["WealthGroupCharacteristicValue"]
             if value["reference_type"] == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY
         }
-        # P doesn't have cattle, so it gets 0 for the value, min_value and max_value, rather than null.
+        # P doesn't have cattle, so it gets 0 for the value, min_value and max_value, rather than null. Similarly, VP
+        # doesn't have sheep, so it gets 0 for the value, but no min_value and max_value, because P doesn't have them.
         # Nobody has goats, so there are no values (i.e. N/A), and a missing household size is unknown rather than 0.
-        # M doesn't have any Summary values, so it doesn't get any 0 values.
+        # M doesn't have any Summary values apart from household size, so it doesn't get any 0 values.
         self.assertEqual(
             summary_values,
             {
                 ("cattle", "VP"): (3, 2, 4),
                 ("cattle", "P"): (0, 0, 0),
+                ("sheep", "P"): (2, "", ""),
+                ("sheep", "VP"): (0, "", ""),
                 ("household size", "VP"): (5, "", ""),
                 ("household size", "P"): (6, "", ""),
+                ("household size", "M"): (7, "", ""),
             },
         )
         # The 0 value is for the Baseline Wealth Group

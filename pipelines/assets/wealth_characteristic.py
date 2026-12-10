@@ -123,9 +123,18 @@ from metadata.models import (  # NOQA: E402
 # Indexes of header rows in the Data3 dataframe (wealth_group_category, district, village)
 HEADER_ROWS = [3, 4, 5]
 
-# Wealth Characteristics that describe the Wealth Group itself, rather than something that households have or do,
-# so a missing value is unknown rather than 0.
-WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS = ("percentage of households", "household size")
+# Numeric Wealth Characteristics where a missing value is unknown rather than 0, because they describe the Wealth
+# Group itself rather than something that households have or do, or because 0 isn't a meaningful value.
+WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS = (
+    "percentage of households",
+    "household size",
+    "percentage of female-headed households",
+    "percentage of male-headed households",
+    "number of wives per husband",
+    "typical age at marriage - boys",
+    "typical age at marriage - girls",
+    "season ranking",
+)
 
 # Section headings that are sometimes repeated in Column A of the WB worksheet and don't describe the row.
 WB_HEADING_LABELS = [
@@ -628,10 +637,13 @@ def wealth_characteristic_instances(
 
     # Baseline Wealth Groups that don't have a numeric Wealth Characteristic in the BSS have a 0 value rather than none.
     # A Wealth Group without any Summary values was never completed in the BSS, so it is N/A rather than 0.
+    # The WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS don't count, because they are often filled in from the wealth
+    # breakdown for a Wealth Group that wasn't interviewed, e.g. P-FHH in ML01 2023-06-30.
     summary_wealth_group_categories = {
         value["wealth_group"][2]
         for value in wealth_group_characteristic_values
         if value["reference_type"] == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY
+        and value["wealth_characteristic_id"] not in WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS
     }
     wealth_group_categories = [
         category
