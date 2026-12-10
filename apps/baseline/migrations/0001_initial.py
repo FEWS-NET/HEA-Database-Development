@@ -1649,7 +1649,7 @@ class Migration(migrations.Migration):
                     models.ForeignKey(
                         on_delete=django.db.models.deletion.CASCADE,
                         to="baseline.community",
-                        verbose_name="Wealth Group",
+                        verbose_name="Community or Village",
                     ),
                 ),
                 (

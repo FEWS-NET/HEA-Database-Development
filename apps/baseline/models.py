@@ -356,7 +356,7 @@ class LivelihoodZoneBaselineManager(common_models.IdentifierManager.from_queryse
 
 class LivelihoodZoneBaseline(common_models.Model):
     """
-    An HEA Baseline for a LivelihoodZone in a given reference year.
+    An HEA Baseline for a Livelihood Zone in a given reference year.
 
     Each LivelihoodZoneVersion contains the uploaded BSS that was used to
     create it.
@@ -809,10 +809,10 @@ class LivelihoodZoneBaselineCorrectionManager(common_models.IdentifierManager):
 
 class LivelihoodZoneBaselineCorrection(common_models.Model):
     """
-    Represents a correction entry for a livelihood zone baseline.
-    Each correction stores information about the changed data,
-    including the worksheet name, cell range, previous and new values,
-    the date of correction, the author of the correction, and a comment explaining the change.
+    A correction to the BSS of a Livelihood Zone Baseline.
+
+    Each correction stores information about the changed data, including the worksheet name, cell range, previous and
+    new values, the date of correction, the author of the correction, and a comment explaining the change.
     """
 
     class WorksheetName(models.TextChoices):
@@ -3252,7 +3252,8 @@ class ReliefGiftOther(LivelihoodActivity):
 class Hunting(LivelihoodActivity):
     """
     Hunting by some households in a Wealth Group for their own consumption, for sale and for other uses.
-    Some BSS have hunting on the Data3 tab, for example, Madagascar/MG23
+
+    Some BSS have hunting on the Data3 tab, for example, Madagascar/MG23.
 
     Stored on the BSS 'Data3' worksheet in the 'Hunting' (Chasse) section, typically starting around Row 48
     """
@@ -3630,7 +3631,7 @@ class SeasonalActivityOccurrenceManager(common_models.IdentifierManager):
 
 class SeasonalActivityOccurrence(common_models.Model):
     """
-    The specific times when a Seasonal Activity is undertaken in a Community or in the Liveihood Zone as a whole.
+    The specific times when a Seasonal Activity is undertaken in a Community or in the Livelihood Zone as a whole.
 
     Stored in the BSS 'Seas Cal' worksheet, if present.
     """
@@ -3737,7 +3738,7 @@ class BaselineSeasonalActivityOccurrenceManager(InheritanceManager, SeasonalActi
 
 class BaselineSeasonalActivityOccurrence(SeasonalActivityOccurrence):
     """
-    The specific times when a Seasonal Activity is undertaken in the Liveihood Zone as a whole.
+    The specific times when a Seasonal Activity is undertaken in the Livelihood Zone as a whole.
 
     Stored in the BSS 'Seas Cal' worksheet, if present.
     """
@@ -3831,7 +3832,7 @@ class CommunityCropProduction(common_models.Model):
 
 class CommunityLivestock(common_models.Model):
     """
-    An animal typically raised by households in a Community, with revelant additional attributes.
+    An animal typically raised by households in a Community, with relevant additional attributes.
 
     This data is captured in the Community-level Form 3's LIVESTOCK PRODUCTION section,
     and is stored inthe BSS 'Production' worksheet. This data supports the
@@ -3839,7 +3840,7 @@ class CommunityLivestock(common_models.Model):
     that is contained in the LIAS. This data is not ingested from the BSS automatically.
     """
 
-    community = models.ForeignKey(Community, on_delete=models.CASCADE, verbose_name=_("Wealth Group"))
+    community = models.ForeignKey(Community, on_delete=models.CASCADE, verbose_name=_("Community or Village"))
     livestock = models.ForeignKey(
         ClassifiedProduct, db_column="livestock_code", on_delete=models.RESTRICT, verbose_name=_("Livestock Type")
     )
@@ -3890,7 +3891,9 @@ class CommunityLivestock(common_models.Model):
 
 class MarketPrice(common_models.Model):
     """
-    Prices for the reference year are interviewed in Form 3
+    The low and high prices of a Product in a Community during the reference year.
+
+    Prices for the reference year are interviewed in Form 3.
 
     Stored on the BSS 'Prices' worksheet.
 
@@ -4133,7 +4136,7 @@ class ExpandabilityFactor(models.Model):
 class CopingStrategy(models.Model):
     """
     The capacity of households to diversify and expand access to various sources of food and income,
-    and thus to cope with a specified hazard
+    and thus to cope with a specified hazard.
 
     Captured in the 'Coping' Sheet of the BSS whenever available
 
