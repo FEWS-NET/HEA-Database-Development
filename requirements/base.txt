@@ -2,11 +2,11 @@
 channels==4.3.1
 # Pin click to avoid "Error: Invalid value for '--policy-file': Policy file YAML is not valid." when running `safety check` with click 8.4.0
 click<8.4.0,>=8.3.0
-dagster==1.13.3
-dagster_aws==0.29.3
-dagster-pipes==1.13.3
-dagster-postgres==0.29.3
-dagster-webserver==1.13.3
+dagster==1.13.33
+dagster_aws==0.29.33
+dagster-pipes==1.13.33
+dagster-postgres==0.29.33
+dagster-webserver==1.13.33
 Django==5.2.19
 django-binary-database-files==1.0.18
 django-cors-headers==4.9.0
@@ -53,7 +53,7 @@ s3fs==2026.9.0
 sentry-sdk[django]==2.8.0
 # Pinned for dagster compatibility. See - https://fewsnet.atlassian.net/browse/HEA-1402
 SQLAlchemy==2.0.54
-sqlparse==0.6.0
+sqlparse==0.6.1
 # Required for DataFrame.to_markdown()
 tabulate==0.9.0
 # Need universal-pathlib > 0.2.0 for gdrivefs support
