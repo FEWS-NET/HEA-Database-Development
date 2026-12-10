@@ -42,6 +42,7 @@ An example of relevant rows from the worksheet:
     | 955 | Other crop: Citrus fruits                                      |     | 0                       | 0                       | 0                       | 0                     |     | 0                                                                        | 0                      | 0                     | 0                      |     |                       |                        |
 """
 
+import functools
 import json
 import os
 from collections import defaultdict
@@ -50,6 +51,7 @@ import django
 import openpyxl
 import pandas as pd
 from dagster import AssetExecutionContext, MetadataValue, Output, asset
+from openpyxl.formula.tokenizer import Token, Tokenizer, TokenizerError
 
 from ..configs import BSSMetadataConfig
 from ..partitions import bss_instances_partitions_def
@@ -70,8 +72,212 @@ from baseline.models import LivelihoodZoneBaseline  # NOQA: E402
 from metadata.models import ActivityLabel  # NOQA: E402
 from pipelines.utils import (  # NOQA: E402
     get_cell_formula,
+    get_errors_metadata,
     get_formula_references,
 )
+
+
+def _get_group_livelihood_strategies(group: dict, livelihood_strategies: list[dict]) -> list[dict]:
+    """
+    Return the Livelihood Strategies from a detail worksheet that belong to a `see Data2` or `see Data3` group.
+
+    The strategies are matched using the subtotal row rather than the subtotal label,
+    because many BSSs reuse the same subtotal label for several sections, e.g. `SUB-TOTAL` for every section in
+    'Data2', or `TOTAL KCALS (%)` for both the wild foods and the fishing sections in 'Data3'. Matching on the
+    label would link the group to the strategies from all of those sections.
+    """
+    subtotal_row_keys = ("income_subtotal_row", "percentage_kcals_subtotal_row")
+    return [
+        strategy
+        for strategy in livelihood_strategies
+        if any(group.get(key) is not None and strategy.get(key) == group.get(key) for key in subtotal_row_keys)
+    ]
+
+
+def _get_if_arguments(tokens: list[Token]) -> list[list[Token]] | None:
+    """
+    Return the tokens for each argument of a formula that consists of a single IF function, e.g. `=IF(a,b,c)`.
+
+    Returns None if the formula is not a single IF function, e.g. `=SUM(C1)`, `=IF(a,b,c)*2` or `=SUM(IF(a,b,c))`.
+    """
+    if not tokens or tokens[0].type != Token.FUNC or tokens[0].value.upper() != "IF(":
+        return None
+    arguments = [[]]
+    depth = 0
+    for i, token in enumerate(tokens[1:], start=1):
+        if token.subtype == Token.OPEN:
+            depth += 1
+        elif token.subtype == Token.CLOSE:
+            if depth == 0:
+                # This closes the IF, so the formula is a single IF only if this is the last token
+                return arguments if i == len(tokens) - 1 else None
+            depth -= 1
+        elif depth == 0 and token.type == Token.SEP and token.subtype == Token.ARG:
+            arguments.append([])
+            continue
+        arguments[-1].append(token)
+    return None
+
+
+def _get_if_result(formula: str) -> str:
+    """
+    Return the part of a formula that a Key Parameter label or value comes from, ignoring the condition of an IF.
+
+    If the formula is a single IF, return its last result that refers to a cell, i.e. the result that applies when
+    the condition is FALSE, and repeat for a nested IF. Otherwise, return the formula unchanged.
+
+    The BSS template uses IF in two ways:
+
+    1. To return a blank instead of an empty or zero value, e.g. `Summ!C181` is
+       `=IF(Data!BE181="","",Data!BE181)`, and `Summ!C201` is `=IF(SUM(C199)=0,"",C199*C200)`. The result we need
+       is the last argument, and the condition only refers to the same cells, or to cells that we don't want to
+       follow. For example, in `Summ!C110`, which is
+       `=IF(C105="","",(SUM(C90)*640-SUM(C91,C95)*(640-300*(C94=0))-SUM(C106,C107)*7865)/2100/365/C$40)`, the
+       condition refers to `Summ!C105` (% milk sold), which refers to the season 2 milk rows.
+
+    2. To swap the local goat sales and the local sheep sales, which must be resolved, otherwise both Key Parameter
+       rows match both Livelihood Strategies. For example, `Summ!C199` (goat sales - local: no. sold) is
+       `=IF(AND(SUM(MAX(Data!$BE199:$BI199))=0,NOT(SUM(MAX(Data!$BE205:$BI205))=0)),Data!BE205,Data!BE199)`, and
+       `Summ!C205` (sheep sales - local: no. sold) is the same with the results reversed. The price rows,
+       `Summ!C200` and `Summ!C206`, and in recent templates the labels, `Summ!A199` and `Summ!A205`, are swapped in
+       the same way. The Key Parameter rows for goat and sheep local sales, typically `Summ!A1009` and `Summ!A1011`,
+       refer to these rows via `Summ!A776` and `Summ!A778`.
+       The swap is needed because the expandability calculation in `Summ!H199` pools goats and sheep, using
+       `SUM(C199,C205)`, and values the pooled sales at the price in `Summ!C200`. `Summ!H205` is blank. If there
+       are sheep but no goats, the swap moves the sheep into row 199 so that the pooled sales get the sheep price.
+       The condition is FALSE unless there are sheep but no goats, and then each row refers to its own 'Data' row,
+       which is the last result. So following the last result resolves `Summ!C199` to `Data!BE199` (goats) and
+       `Summ!C205` to `Data!BE205` (sheep).
+
+    shortcut: if a BSS has sheep but no goats, then the condition is TRUE, but we still resolve the Key Parameter for
+    `Summ!A1009` to the goat row instead of the sheep row. No BSS met that condition in November 2026. To support
+    it, evaluate the condition using the values from the 'Data' worksheet.
+    """
+    try:
+        tokens = Tokenizer(formula).items
+    except TokenizerError:
+        return formula
+    while arguments := _get_if_arguments(tokens):
+        results = [
+            argument
+            for argument in arguments[1:]
+            if any(token.type == Token.OPERAND and token.subtype == Token.RANGE for token in argument)
+        ]
+        if not results:
+            # None of the results refer to a cell, e.g. `=IF(C1009>C$932,"yes","")`, so keep the whole formula
+            break
+        tokens = results[-1]
+    return "=" + "".join(token.value for token in tokens)
+
+
+def _get_key_parameter_data_rows(summ_worksheet, row: int) -> set[int]:
+    """
+    Return the rows in the 'Data' worksheet that a Key Parameter row in the 'Summ' worksheet is calculated from.
+
+    The label in column A of a Key Parameter row refers, possibly via intermediate rows, either to a label in the
+    'Data' worksheet, or to a label in the upper part of the 'Summ' worksheet that mirrors the 'Data' worksheet, e.g.
+    `Summ!A1004` is `=A771`, `Summ!A771` is `=A181` and `Summ!A181` is `Pig sales - local: no. sold`. Those mirror
+    labels are template text and are often in English even when the 'Data' worksheet is in French, so in that case
+    we follow the formula in column C of the mirror row back to the 'Data' worksheet instead, e.g. `Summ!C181` is
+    `=IF(Data!BE181="","",Data!BE181)`.
+
+    Only the 'Data' rows from the shallowest level of references are returned, because the deeper references are
+    indirect inputs. For example, the kcals for `Cows' milk - season 1` reach the season 1 milk rows at one level and
+    the season 2 milk rows at a deeper level.
+
+    Formulas that are a single IF are resolved to their last result before following the references, see
+    `_get_if_result`. This is required for the goat and sheep local sales rows, which the template swaps using an IF.
+    """
+    # Follow the label in column A, e.g. `Summ!A1004` is `=A771`, so continue with `Summ!A771`, which is `=A181`.
+    seen = set()
+    while (formula := get_cell_formula(summ_worksheet, f"A{row}")) and row not in seen:
+        seen.add(row)
+        # Resolve the IF, so that a label that the template swaps refers to a single 'Data' row
+        references = get_formula_references(_get_if_result(formula), default_sheet="Summ")
+        if data_rows := {
+            reference["start_row"]
+            for reference in references
+            if reference["sheet"] == "Data" and reference["start_col"] == "A"
+        }:
+            # The label comes from the 'Data' worksheet, e.g. `Summ!A386` is `=IF(Data!A578="","",Data!A578)`, so
+            # return {578}. A swapped label returns its own row, e.g. `Summ!A205` is
+            # `=IF(AND(SUM(MAX(Data!$BE199:$BI199))=0,...),Data!A199,Data!A205)`, so return {205}.
+            return data_rows
+        summ_rows = {
+            reference["start_row"]
+            for reference in references
+            if reference["sheet"] == "Summ" and reference["start_col"] == "A"
+        }
+        if len(summ_rows) != 1:
+            # The label isn't a simple reference to another label, e.g. it is `=CONCATENATE("Travail: ",Check!B79)`
+            # or combines several labels, so we can't tell which row it comes from.
+            return set()
+        row = summ_rows.pop()
+
+    # The loop ended because `Summ!A{row}` isn't a formula. Either it is a template label from the upper part of the
+    # 'Summ' worksheet, e.g. `Summ!A181` is `Pig sales - local: no. sold`, or the formulas in the Key Parameter row
+    # have been replaced with values, e.g. `Summ!A1004` is `Pig sales - local: no. sold` and `Summ!C1004` is `0`, in
+    # which case the loop below doesn't find any formulas either, and returns an empty set.
+    # Now follow the value formulas in column C, which contains the values for the Very Poor Wealth Group in the
+    # Baseline scenario. Stay in column C, so we don't follow other calculations in the same row, e.g. the adjustments
+    # in column M.
+    summ_rows = {row}
+    seen = set()
+    while summ_rows:
+        seen |= summ_rows
+        data_rows = set()
+        next_summ_rows = set()
+        for summ_row in summ_rows:
+            formula = get_cell_formula(summ_worksheet, f"C{summ_row}")
+            # Resolve the IF, so that a value that the template swaps refers to a single 'Data' row, e.g.
+            # `Summ!C199` (goat sales - local) resolves to `Data!BE199` and not to `Data!BE205` (sheep sales - local)
+            references = get_formula_references(_get_if_result(formula), default_sheet="Summ") if formula else []
+            for reference in references:
+                if reference["sheet"] == "Data":
+                    data_rows.update(range(reference["start_row"], reference["end_row"] + 1))
+                elif reference["sheet"] == "Summ" and reference["start_col"] == "C" and not reference["is_range"]:
+                    next_summ_rows.add(reference["start_row"])
+        if data_rows:
+            # This level of references reached the 'Data' worksheet, so return those rows without following the
+            # deeper references.
+            # For example, `Summ!C181` is `=IF(Data!BE181="","",Data!BE181)`, so return {181}. For
+            # `Cows' milk - season 1`, `Summ!C692` is `=SUM($C$110)`, and `Summ!C110` is
+            # `=IF(C105="","",(SUM(C90)*640-SUM(C91,C95)*(640-300*(C94=0))-SUM(C106,C107)*7865)/2100/365/C$40)`.
+            # At the next level `Summ!C91` is `=IF(Data!BE91="","",Data!BE91)`, and similarly for C94, C95, C106
+            # and C107, so return {91, 94, 95, 106, 107}. `Summ!C105` (% sold), which refers to the season 2 cells,
+            # is only in the condition of the IF, so it isn't followed.
+            return data_rows
+        summ_rows = next_summ_rows - seen
+    # The loop ended because no 'Data' rows were found, e.g. the formulas have been replaced with values, or
+    # they only refer to other worksheets, such as `Summ!C40`, which is `=IF(WB!BL15="","",WB!BL15)`.
+    return set()
+
+
+def _get_formula_livelihood_strategies(summ_worksheet, row: int, livelihood_strategies: list[dict]) -> list[dict]:
+    """
+    Return the Livelihood Strategies from the 'Data' worksheet that a Key Parameter row is calculated from.
+
+    The strategies are found by following the formulas from the 'Summ' worksheet in the original BSS back to the
+    rows in the 'Data' worksheet, and then finding the strategies whose `row_sources` contain those rows.
+
+    We use `row_sources` rather than `attribute_rows`, because `row_sources` only contains the rows that the strategy
+    was read from, whereas `attribute_rows` also records the current row for attributes that are inferred, e.g. a
+    calculated `kcals_consumed` points at the first row of the next strategy. Materializations of
+    `livelihood_activity_instances` from before November 2026 don't contain `row_sources`, and so don't match.
+    """
+    if summ_worksheet is None:
+        return []
+    data_rows = _get_key_parameter_data_rows(summ_worksheet, row)
+    matches = [
+        strategy
+        for strategy in livelihood_strategies
+        # The JSON IO manager saves the keys of row_sources as strings
+        if data_rows & {int(source_row) for source_row in strategy.get("row_sources", {})}
+    ]
+    # The milk kcals in the 'Summ' worksheet include the kcals from the butter made from that milk
+    if any(strategy["strategy_type"] == "MilkProduction" for strategy in matches):
+        matches = [strategy for strategy in matches if strategy["strategy_type"] != "ButterProduction"]
+    return matches
 
 
 def _get_livelihood_activity_groups(
@@ -92,6 +298,13 @@ def _get_livelihood_activity_groups(
     This map is created by reading the formulae from column B in the 'Data' worksheet to identify the source rows in
     the 'Data2' or 'Data3' worksheet. It uses openpyxl to read the original file to access the formulae.
 
+    Rows without a formula in column B are ignored, and only the first subtotal row for each attribute is used. For
+    example, in the French template the labels in `Data!A582:A585` are one row higher than in the English template,
+    so the price row `Data!A585` is labelled `revenu`, and the income row with the formula that refers to 'Data2' is
+    `Data!A586`. And the group for `Cueillette -- voir Data 3` continues into the rows for `Autre nourriture: Autre`,
+    because that label isn't recognized as the start of a new Livelihood Strategy. A group is only an error if it
+    doesn't have any subtotal rows.
+
     Note that because openpyxl can't read .xls files, and xlrd can't read formulae, this function only works
     for .xlsx files.
     """
@@ -109,7 +322,17 @@ def _get_livelihood_activity_groups(
         livelihood_zone_baseline.livelihood_zone_id,
     )
 
+    subtotal_attributes = ("income", "percentage_kcals")
+
     def finalize_group(group, row_errors):
+        """
+        Save the group if it has at least one subtotal row and no errors, otherwise save the errors.
+        """
+        if not row_errors and not any(f"{attribute}_subtotal_row" in group for attribute in subtotal_attributes):
+            row_errors.append(
+                "No subtotal row in '%s' found for '%s' from 'Data'!A%s"
+                % (group["detail_sheet"], group["summary_label"], group["summary_row"])
+            )
         if not row_errors:
             groups[group["summary_label"]] = group
         else:
@@ -145,16 +368,18 @@ def _get_livelihood_activity_groups(
         elif group:
             # We are within a summary group, so look for rows for the summary attributes.
             attribute = label_attributes["attribute"]
-            if attribute in ("income", "percentage_kcals"):
+            # Only use the first subtotal row for each attribute, because the group may continue into the rows for
+            # the next Livelihood Strategy, e.g. `Autre nourriture: Autre` after `Cueillette -- voir Data 3`.
+            if attribute in subtotal_attributes and f"{attribute}_subtotal_row" not in group:
                 # Find the referenced subtotal row from the formula in the summary row in the Data worksheet,
-                # using the original workbook to access the actual formula.
-                formula = get_cell_formula(original_workbook["Data"], f"B{row}")
-                if not formula:
-                    group_errors.append("No formula found in 'Data'!B%s for label '%s'" % (row, label))
-                else:
+                # using the original workbook to access the actual formula. Ignore rows without a formula, e.g. the
+                # French template has a price row labelled `revenu` in `Data!A585`, before the `revenus` row in
+                # `Data!A586` that refers to 'Data2'.
+                if formula := get_cell_formula(original_workbook["Data"], f"B{row}"):
                     references = get_formula_references(formula, default_sheet="Data")
                     for reference in references:
-                        if reference["sheet"] == detail_sheet:
+                        # Some BSSs name the worksheet 'Data 2', e.g. `=IF(SUM('Data 2'!B120)>0, 'Data 2'!B120,"")`
+                        if reference["sheet"].replace(" ", "") == detail_sheet:
                             group[f"{attribute}_subtotal_row"] = reference["start_row"]
                             group[f"{attribute}_subtotal_label"] = detail_dataframe.loc[reference["start_row"], "A"]
                             break
@@ -208,7 +433,7 @@ def livelihood_activity_groups(
         context.log.warning(
             "Unable to map livelihood activity groups in BSS %s:\n%s" % (partition_key, "\n".join(errors))
         )
-        metadata["errors"] = MetadataValue.md(f'```text\n{"\n".join(errors)}\n```')
+        metadata["errors"] = get_errors_metadata(errors)
 
     return Output(groups, metadata=metadata)
 
@@ -248,25 +473,33 @@ def key_parameter_instances(
         return Output({}, metadata={"message": "No key parameter dataframe to parse"})
 
     partition_key = context.asset_partition_key_for_output()
+    livelihood_zone_baseline = LivelihoodZoneBaseline.objects.get_by_natural_key(*partition_key.split("~")[1:])
+
+    @functools.cache
+    def get_original_summ_worksheet():
+        """
+        Return the 'Summ' worksheet from the original BSS, or None if it can't be read, e.g. because it is an .xls file.
+
+        The original BSS still contains the formulas, even if the corrected BSS has replaced them with values. The
+        workbook is only loaded when it is needed, because loading it is slow.
+        """
+        with livelihood_zone_baseline.bss.open() as original_file:
+            try:
+                return openpyxl.load_workbook(original_file, data_only=False)["Summ"]
+            except Exception:
+                return None
+
     livelihood_strategy_map = defaultdict(list)
     for strategy in livelihood_activity_instances.get("LivelihoodStrategy", []):
         livelihood_strategy_map[strategy["activity_label"]].append(strategy)
+    detail_sheet_strategies = {
+        "Data2": other_cash_income_instances.get("LivelihoodStrategy", []),
+        "Data3": wild_foods_instances.get("LivelihoodStrategy", []),
+    }
     for group_label, group in livelihood_activity_groups.items():
-        if group["detail_sheet"] == "Data2":
-            livelihood_strategy_map[group_label] = [
-                strategy
-                for strategy in other_cash_income_instances.get("LivelihoodStrategy", [])
-                if strategy.get("income_subtotal_label") == group.get("income_subtotal_label")
-            ]
-        elif group["detail_sheet"] == "Data3":
-            livelihood_strategy_map[group_label] = [
-                strategy
-                for strategy in wild_foods_instances.get("LivelihoodStrategy", [])
-                if (
-                    (strategy.get("income_subtotal_label") == group.get("income_subtotal_label"))
-                    or strategy.get("percentage_kcals_subtotal_label") == group.get("percentage_kcals_subtotal_label")
-                )
-            ]
+        livelihood_strategy_map[group_label] = _get_group_livelihood_strategies(
+            group, detail_sheet_strategies.get(group["detail_sheet"], [])
+        )
 
     # Find the columns that contain monitor_quantity and monitor_price
     quantity_column = None
@@ -328,7 +561,19 @@ def key_parameter_instances(
                     errors.append("No LivelihoodStrategy label for Key Parameter at 'Summ'!%s%s" % ("A", row))
                     continue
 
-                livelihood_strategies = livelihood_strategy_map.get(label)
+                livelihood_strategies = livelihood_strategy_map.get(label, [])
+
+                if len(livelihood_strategies) != 1 and label not in livelihood_activity_groups:
+                    # The label may not match a single strategy in the 'Data' worksheet, e.g. because the 'Summ'
+                    # labels are in English and the 'Data' labels are in French, so follow the formulas instead.
+                    livelihood_strategies = (
+                        _get_formula_livelihood_strategies(
+                            get_original_summ_worksheet(),
+                            row,
+                            livelihood_activity_instances.get("LivelihoodStrategy", []),
+                        )
+                        or livelihood_strategies
+                    )
 
                 if not livelihood_strategies:
                     errors.append(
@@ -385,7 +630,7 @@ def key_parameter_instances(
         if config.strict:
             raise RuntimeError("Unable to match key parameters in BSS %s:\n%s" % (partition_key, "\n".join(errors)))
         context.log.warning("Unable to match key parameters in BSS %s:\n%s" % (partition_key, "\n".join(errors)))
-        metadata["errors"] = MetadataValue.md(f'```text\n{"\n".join(errors)}\n```')
+        metadata["errors"] = get_errors_metadata(errors)
 
     return Output({"KeyParameter": key_parameters}, metadata=metadata)
 

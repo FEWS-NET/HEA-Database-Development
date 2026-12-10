@@ -12,7 +12,7 @@ from django.contrib.gis.db import models
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
-from django.core.validators import MaxValueValidator, MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db.models import (
     Case,
     Count,
@@ -149,9 +149,18 @@ class LivelihoodZone(common_models.Model):
     so that we can distinguish, for example, between NG01-2012 and NG01-2017.
     """
 
+    RESERVED_CODE_CHARACTER = "~"
+
     code = models.CharField(
         max_length=25,
         primary_key=True,
+        validators=[
+            RegexValidator(
+                regex=RESERVED_CODE_CHARACTER,
+                inverse_match=True,
+                message=_("~ is a reserved character and cannot be used in a code. Use - instead, e.g. MG16-2025."),
+            )
+        ],
         verbose_name=_("code"),
         help_text=_("Primary identifier for the Livelihood Zone"),
     )
@@ -749,6 +758,7 @@ class LivelihoodZoneBaselineCorrection(common_models.Model):
         TIMELINE = "Timeline", _("Timeline")
         SEAS_CAL = "Seas Cal", _("Seas Cal")
         EXP_FACTORS = "Exp factors", _("Exp factors")
+        GRAPHS = "Graphs", _("Graphs")
 
     livelihood_zone_baseline = models.ForeignKey(
         LivelihoodZoneBaseline,

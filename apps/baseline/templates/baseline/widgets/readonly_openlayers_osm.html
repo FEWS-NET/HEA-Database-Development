@@ -1,0 +1,14 @@
+{% include "gis/openlayers-osm.html" %}
+<script>
+    // Make the map view-only: remove the draw and modify interactions Django's MapWidget always adds.
+    (function (widget) {
+        if (!widget || !widget.map) {
+            return;
+        }
+        Object.values(widget.interactions).forEach(function (interaction) {
+            if (interaction) {
+                widget.map.removeInteraction(interaction);
+            }
+        });
+    })(window.{{ module }});
+</script>

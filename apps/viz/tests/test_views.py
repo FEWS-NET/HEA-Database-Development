@@ -1,4 +1,5 @@
 import datetime
+import json
 import pickle
 import tempfile
 from io import BytesIO
@@ -372,6 +373,8 @@ class BSSViewerViewTestCase(TestCase):
         # openpyxl doesn't save calculated values, so the formula in C3 has no saved value
         self.assertEqual(response.context["columns"], ["A", "B"])
         self.assertEqual(response.context["rows"], [["Livelihood activity", ""], ["", ""], ["", "2"]])
+        # The livelihood_activity_instances asset hasn't been materialized, so there are no row sources
+        self.assertEqual(response.context["row_sources"], {})
 
     def test_bss_viewer_formulas(self):
         """
@@ -392,6 +395,16 @@ class BSSViewerViewTestCase(TestCase):
         self.assertEqual(response.context["sheet_name"], "WB")
         self.assertEqual(response.context["rows"], [["Wealth group"]])
 
+    def test_bss_viewer_frozen_rows(self):
+        """
+        The viewer freezes column A and the wealth group rows, 3:5, on the Data worksheet.
+        """
+        response = self.client.get(self.url, {"partition_key": self.partition_key})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "bss-viewer__grid--frozen")
+        # The Data worksheet in the test workbook only has 3 rows, so only row 3 is frozen
+        self.assertContains(response, '<tr class="bss-viewer__frozen-row">', count=1)
+
     def test_bss_viewer_corrected(self):
         """
         The viewer shows the corrected BSS from the latest materialization of the corrected_files asset.
@@ -409,6 +422,96 @@ class BSSViewerViewTestCase(TestCase):
             response = self.client.get(self.url, {"partition_key": self.partition_key, "file": "corrected"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["rows"][2], ["", "3"])
+
+    def test_bss_viewer_row_sources(self):
+        """
+        The labels in Column A show the row sources from the latest materialization of the instances asset.
+        """
+        instances = {
+            "LivelihoodStrategy": [
+                {
+                    "bss_sheet": "Data",
+                    "row_sources": {
+                        "1": {
+                            "label": "Livelihood activity",
+                            "source": "Override",
+                            "attributes": {"strategy_type": "MilkProduction", "is_start": True},
+                        },
+                        # Instances materialized before the row sources included the attributes
+                        "3": 'Regular Expression - r"{product_pattern}"',
+                    },
+                },
+                # Row sources from other worksheets are ignored
+                {"bss_sheet": "Data2", "row_sources": {"2": {"label": "", "source": "Override", "attributes": {}}}},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "livelihood_activity_instances.json"
+            path.write_text(json.dumps(instances))
+            self.instance.report_runless_asset_event(
+                dg.AssetMaterialization(
+                    asset_key="livelihood_activity_instances",
+                    partition=self.partition_key,
+                    metadata={"path": dg.MetadataValue.path(str(path))},
+                )
+            )
+            response = self.client.get(self.url, {"partition_key": self.partition_key})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.context["row_sources"],
+            {
+                1: "Override\nstrategy_type: MilkProduction\nis_start: True",
+                3: 'Regular Expression - r"{product_pattern}"',
+            },
+        )
+        self.assertContains(
+            response,
+            '<td class="bss-viewer__row-source" title="Override\nstrategy_type: MilkProduction\nis_start: True">'
+            "Livelihood activity</td>",
+            html=True,
+        )
+
+    def test_bss_viewer_worksheet_name_with_space(self):
+        """
+        A worksheet named 'Data 2' shows the row sources and frozen rows for 'Data2'.
+        """
+        workbook = openpyxl.Workbook()
+        workbook.active.title = "Data 2"
+        for row in range(1, 6):
+            workbook["Data 2"][f"A{row}"] = f"Label {row}"
+        content = BytesIO()
+        workbook.save(content)
+        instances = {
+            "LivelihoodStrategy": [
+                {
+                    "bss_sheet": "Data2",
+                    "row_sources": {"2": {"label": "Label 2", "source": "Override", "attributes": {}}},
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            corrected_path = Path(directory) / "corrected_files.pickle"
+            corrected_path.write_bytes(pickle.dumps(content))
+            instances_path = Path(directory) / "other_cash_income_instances.json"
+            instances_path.write_text(json.dumps(instances))
+            for asset_key, path in [
+                ("corrected_files", corrected_path),
+                ("other_cash_income_instances", instances_path),
+            ]:
+                self.instance.report_runless_asset_event(
+                    dg.AssetMaterialization(
+                        asset_key=asset_key,
+                        partition=self.partition_key,
+                        metadata={"path": dg.MetadataValue.path(str(path))},
+                    )
+                )
+            response = self.client.get(
+                self.url, {"partition_key": self.partition_key, "file": "corrected", "sheet": "Data 2"}
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["sheet_name"], "Data 2")
+        self.assertEqual(response.context["row_sources"], {2: "Override"})
+        self.assertEqual(response.context["frozen_rows"], range(3, 6))
 
     def test_bss_viewer_corrected_not_materialized(self):
         """

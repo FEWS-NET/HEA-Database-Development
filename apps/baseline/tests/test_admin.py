@@ -1,9 +1,11 @@
+import json
 import re
 from datetime import datetime
 
 from bs4 import BeautifulSoup
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
+from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase
@@ -166,6 +168,18 @@ class LivelihoodZoneAdminTestCase(TestCase):
         self.assertNotContains(response, self.livelihood_zone2.name)
 
 
+def square_geojson_geometry(x: float, y: float, size: float = 1.0) -> dict:
+    """
+    Return a GeoJSON Polygon geometry for a square with its lower-left corner at (x, y).
+
+    Used to build small, valid test geographies.
+    """
+    return {
+        "type": "Polygon",
+        "coordinates": [[[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]],
+    }
+
+
 class LivelihoodZoneBaselineAdminTestCase(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -215,6 +229,10 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         activate("en")
         cls.url = reverse("admin:baseline_livelihoodzonebaseline_changelist")
         cls.site = AdminSite()
+        cls.baseline_without_geography = LivelihoodZoneBaselineFactory(geography=None)
+        cls.baseline_with_geography = LivelihoodZoneBaselineFactory(
+            geography=MultiPolygon(Polygon.from_bbox((40, 5, 41, 6)), srid=4326)
+        )
 
     def setUp(self):
         self.client.login(username="admin", password="admin")
@@ -411,6 +429,105 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertTrue(LivelihoodZoneBaseline.objects.all().count(), current_count + 1)
         self.assertTrue(LivelihoodZoneBaseline.objects.filter(livelihood_zone=livelihood_zone).exists())
+
+    def change_url(self, baseline: LivelihoodZoneBaseline) -> str:
+        """
+        Return the admin change URL for a baseline.
+        """
+        return reverse("admin:baseline_livelihoodzonebaseline_change", args=[baseline.pk])
+
+    def change_form_data(self, baseline: LivelihoodZoneBaseline, **extra) -> dict:
+        """
+        Return POST data for the admin change form that preserves the baseline's existing values.
+        """
+        data = {
+            "name_en": baseline.name_en,
+            "livelihood_zone": baseline.livelihood_zone_id,
+            "primary_livelihood_system": baseline.primary_livelihood_system_id,
+            "source_organization": baseline.source_organization_id,
+            "bss_language": baseline.bss_language,
+            "currency": baseline.currency_id,
+            "reference_year_start_date": baseline.reference_year_start_date.isoformat(),
+            "reference_year_end_date": baseline.reference_year_end_date.isoformat(),
+            "population_source": baseline.population_source,
+            "population_estimate": baseline.population_estimate,
+            "corrections-TOTAL_FORMS": "0",
+            "corrections-INITIAL_FORMS": "0",
+            "corrections-MIN_NUM_FORMS": "0",
+            "corrections-MAX_NUM_FORMS": "1000",
+        }
+        data.update(extra)
+        return data
+
+    def assert_extent(self, baseline: LivelihoodZoneBaseline, expected: tuple[float, ...]):
+        """
+        Assert that the baseline's saved geography has the expected extent, allowing for reprojection drift.
+        """
+        baseline.refresh_from_db()
+        for actual_value, expected_value in zip(baseline.geography.extent, expected, strict=True):
+            self.assertAlmostEqual(actual_value, expected_value, places=9)
+
+    def assert_saved(self, response):
+        """
+        Assert that the change form was saved, showing the form errors if it was not.
+        """
+        if response.status_code != 302:
+            self.fail(f"Change form was not saved: {response.context['adminform'].form.errors.as_data()}")
+
+    def upload(self, baseline: LivelihoodZoneBaseline, geojson_text: str):
+        """
+        Post the admin change form for a baseline with a GeoJSON file upload.
+        """
+        geojson_file = SimpleUploadedFile("zone.geojson", geojson_text.encode(), content_type="application/geo+json")
+        return self.client.post(
+            self.change_url(baseline), self.change_form_data(baseline, geography_geojson_file=geojson_file)
+        )
+
+    def test_upload_geojson_file_sets_geography(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)},
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(35, 10)},
+            ],
+        }
+        self.assert_saved(self.upload(self.baseline_without_geography, json.dumps(geojson)))
+        self.baseline_without_geography.refresh_from_db()
+        self.assertIsInstance(self.baseline_without_geography.geography, MultiPolygon)
+        self.assertEqual(self.baseline_without_geography.geography.num_geom, 2)
+        self.assert_extent(self.baseline_without_geography, (30.0, 10.0, 36.0, 11.0))
+
+    def test_upload_in_other_crs_replaces_geography_in_wgs84(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::3857"}},
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": square_geojson_geometry(3339584.72, 1118889.97, 111319.49),
+                }
+            ],
+        }
+        self.assert_saved(self.upload(self.baseline_with_geography, json.dumps(geojson)))
+        self.baseline_with_geography.refresh_from_db()
+        min_x, min_y, max_x, max_y = self.baseline_with_geography.geography.extent
+        self.assertAlmostEqual(min_x, 30, places=3)
+        self.assertAlmostEqual(min_y, 10, places=3)
+        self.assertAlmostEqual(max_x, 31, places=3)
+
+    def test_invalid_upload_shows_error_and_keeps_geography(self):
+        invalid_uploads = {
+            "not polygons": json.dumps({"type": "Point", "coordinates": [30, 10]}),
+            # GDAL would otherwise open this as a file path
+            "not a JSON object": "/etc/hosts",
+        }
+        for description, geojson_text in invalid_uploads.items():
+            with self.subTest(description):
+                response = self.upload(self.baseline_with_geography, geojson_text)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("geography_geojson_file", response.context["adminform"].form.errors)
+                self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
 
 
 class LivelihoodStrategyAdminTestCase(TestCase):
@@ -1066,6 +1183,20 @@ class LivelihoodActivityAdminTestCase(TestCase):
         result_list_str = str(result_list)
         self.assertIn(f'value="{self.activity1.pk}"', result_list_str)
         self.assertNotIn(f'value="{self.activity2.pk}"', result_list_str)
+
+    def test_search_by_zone_code_excludes_other_zones(self):
+        zone_code = self.livelihood_zone_baseline1.livelihood_zone.code
+        # A Season shared across zones lists every zone code in its aliases.
+        season = self.livelihood_strategy2.season
+        season.aliases = [f"a ({zone_code})"]
+        season.save()
+        url = reverse("admin:baseline_livelihoodactivity_changelist") + f"?q={zone_code}"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        result_list_str = str(BeautifulSoup(response.content, "html.parser").find(id="result_list"))
+        self.assertIn(f'value="{self.activity1.pk}"', result_list_str)
+        self.assertNotIn(f'value="{self.activity2.pk}"', result_list_str)
+        self.assertNotIn(f'value="{self.activity3.pk}"', result_list_str)
 
     def test_get_product_common_name(self):
         modeladmin = LivelihoodActivityAdmin(LivelihoodActivity, self.site)

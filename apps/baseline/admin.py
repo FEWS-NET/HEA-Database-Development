@@ -4,6 +4,7 @@ from copy import deepcopy
 from django import forms
 from django.contrib import admin
 from django.contrib.gis.admin import GISModelAdmin
+from django.contrib.gis.db.models import GeometryField
 from django.utils.translation import gettext_lazy as _
 
 from common.fields import translation_fields
@@ -14,6 +15,7 @@ from .forms import (
     FoodPurchaseForm,
     LivelihoodActivityForm,
     LivelihoodStrategyForm,
+    LivelihoodZoneBaselineForm,
     MeatProductionForm,
     MilkProductionForm,
     OtherCashIncomeForm,
@@ -23,6 +25,7 @@ from .forms import (
     WealthGroupCharacteristicValueForm,
     WealthGroupForm,
 )
+from .mixins import LivelihoodZoneSearchMixin
 from .models import (
     BaselineLivelihoodActivity,
     ButterProduction,
@@ -61,6 +64,7 @@ from .models import (
     WealthGroupCharacteristicValue,
     WildFoodGathering,
 )
+from .widgets import ReadOnlyOSMWidget
 
 admin.site.site_header = "Livelihoods Database Administration"
 admin.site.index_title = "Livelihoods Database"
@@ -130,7 +134,7 @@ class LivelihoodZoneAdmin(admin.ModelAdmin):
         return super().get_queryset(request).select_related("country")
 
 
-class LivelihoodZoneBaselineCorrectionAdmin(admin.ModelAdmin):
+class LivelihoodZoneBaselineCorrectionAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     list_display = (
         "livelihood_zone_baseline",
         "worksheet_name",
@@ -200,14 +204,28 @@ class LivelihoodZoneBaselineCorrectionInlineAdmin(admin.StackedInline):
 
 class GISModelAdminReadOnly(GISModelAdmin):
     """
-    A GISModelAdmin where the geometry field is read-only
+    A GISModelAdmin where the geometry field is read-only.
+
+    The geometry form field is disabled, so Django keeps the stored value, and the widget does
+    not post the geometry, so saving the form is not limited by the size of the geometry.
     """
 
+    gis_widget = ReadOnlyOSMWidget
     # disabled set to True removes the "Delete all Features"
     gis_widget_kwargs = {"attrs": {"map_width": 1000, "modifiable": False, "disabled": True}}
 
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        """
+        Disable geometry form fields so their stored values are kept on save.
+        """
+        formfield = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if isinstance(db_field, GeometryField) and formfield is not None:
+            formfield.disabled = True
+        return formfield
 
-class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
+
+class LivelihoodZoneBaselineAdmin(LivelihoodZoneSearchMixin, GISModelAdminReadOnly):
+    form = LivelihoodZoneBaselineForm
     fieldsets = [
         (
             None,
@@ -240,6 +258,7 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
                 "classes": ["collapse", "extrapretty"],
                 "fields": [
                     "geography",
+                    "geography_geojson_file",
                     "bss_content_hash",
                     "bss_uploaded_datetime",
                     "bss_size",
@@ -276,6 +295,7 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
         "poor_survival_non_food_expenditure",
         "annual_kcals_cost",
     )
+    livelihood_zone_search_field = "livelihood_zone"
     search_fields = (
         "livelihood_zone__code",
         "livelihood_zone__alternate_code",
@@ -360,20 +380,23 @@ class LivelihoodZoneBaselineAdmin(GISModelAdminReadOnly):
         return instance.poor_survival_non_food_expenditure
 
     def get_fieldsets(self, request, obj=None):
-        fieldsets = super().get_fieldsets(request, obj=obj)
-        if obj and obj.geography:
-            # Check if 'geography' field has a value
-            return fieldsets
-        else:
-            # Find the "Additional" fieldset and remove the "geography" field
+        """
+        Only show the geography map when the baseline has a geography.
+
+        The GeoJSON upload is always shown so that a geography can be added to baselines whose
+        zones are not available in FDW. The fieldsets are copied so that removing the map for one
+        baseline does not remove it from the class-level fieldsets used for every other baseline.
+        """
+        fieldsets = deepcopy(super().get_fieldsets(request, obj=obj))
+        if not (obj and obj.geography):
             for fieldset in fieldsets:
                 if fieldset[0] == "Additional":
                     fieldset[1]["fields"] = [field for field in fieldset[1]["fields"] if field != "geography"]
                     break
-            return fieldsets
+        return fieldsets
 
 
-class CommunityAdmin(GISModelAdminReadOnly):
+class CommunityAdmin(LivelihoodZoneSearchMixin, GISModelAdminReadOnly):
     form = CommunityForm
     fields = (
         "name",
@@ -435,7 +458,7 @@ class CommunityAdmin(GISModelAdminReadOnly):
         return fields
 
 
-class LivelihoodStrategyAdmin(admin.ModelAdmin):
+class LivelihoodStrategyAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     form = LivelihoodStrategyForm
     fields = (
         "livelihood_zone_baseline",
@@ -504,7 +527,7 @@ class LivelihoodStrategyAdmin(admin.ModelAdmin):
         )
 
 
-class KeyParameterAdmin(admin.ModelAdmin):
+class KeyParameterAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     autocomplete_fields = ("livelihood_strategy",)
     fields = (
         "livelihood_strategy",
@@ -516,6 +539,7 @@ class KeyParameterAdmin(admin.ModelAdmin):
         "monitor_quantity",
         "monitor_price",
     )
+    livelihood_zone_search_field = "livelihood_strategy__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "livelihood_strategy__livelihood_zone_baseline__livelihood_zone__code",
         "livelihood_strategy__livelihood_zone_baseline__livelihood_zone__alternate_code",
@@ -592,7 +616,7 @@ class WealthGroupCharacteristicValueInlineAdmin(admin.TabularInline):
         return extra
 
 
-class LivelihoodActivityAdmin(admin.ModelAdmin):
+class LivelihoodActivityAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     form = LivelihoodActivityForm
 
     # Maps strategy_type to the subclass accessor name, its form, extra fieldsets,
@@ -883,7 +907,7 @@ class LivelihoodActivityAdmin(admin.ModelAdmin):
     ]
 
 
-class WealthGroupCharacteristicValueAdmin(admin.ModelAdmin):
+class WealthGroupCharacteristicValueAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     form = WealthGroupCharacteristicValueForm
     list_display = [
         "wealth_group",
@@ -906,6 +930,7 @@ class WealthGroupCharacteristicValueAdmin(admin.ModelAdmin):
         ("unit_of_measure", admin.RelatedOnlyFieldListFilter),
     )
 
+    livelihood_zone_search_field = "wealth_group__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "wealth_group__wealth_group_category__code__iexact",
         "wealth_group__wealth_group_category__aliases",
@@ -1292,7 +1317,7 @@ class CommunityRelatedOnlyFieldListFilter(admin.RelatedOnlyFieldListFilter):
         ]
 
 
-class WealthGroupAdmin(admin.ModelAdmin):
+class WealthGroupAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     change_form_template = "admin/baseline/wealthgroup/change_form.html"
     form = WealthGroupForm
     fields = (
@@ -1406,7 +1431,7 @@ class BaselineLivelihoodActivityAdmin(LivelihoodActivityAdmin):
         return False
 
 
-class LivelihoodProductCategoryAdmin(admin.ModelAdmin):
+class LivelihoodProductCategoryAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "baseline_livelihood_activity",
         "basket",
@@ -1418,6 +1443,7 @@ class LivelihoodProductCategoryAdmin(admin.ModelAdmin):
         "basket",
         "percentage_allocation_to_basket",
     )
+    livelihood_zone_search_field = "baseline_livelihood_activity__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "baseline_livelihood_activity__livelihood_zone_baseline__livelihood_zone__code",
         "baseline_livelihood_activity__livelihood_zone_baseline__livelihood_zone__alternate_code",
@@ -1440,7 +1466,7 @@ class LivelihoodProductCategoryAdmin(admin.ModelAdmin):
         )
 
 
-class SeasonalActivityAdmin(admin.ModelAdmin):
+class SeasonalActivityAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "livelihood_zone_baseline",
         "seasonal_activity_type",
@@ -1493,7 +1519,7 @@ class SeasonalActivityAdmin(admin.ModelAdmin):
         return queryset, use_distinct
 
 
-class SeasonalActivityOccurrenceAdmin(admin.ModelAdmin):
+class SeasonalActivityOccurrenceAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     list_display = (
         "seasonal_activity",
         "community",
@@ -1545,7 +1571,7 @@ class SeasonalActivityOccurrenceAdmin(admin.ModelAdmin):
         return obj.seasonal_activity.is_key
 
 
-class CommunityCropProductionAdmin(admin.ModelAdmin):
+class CommunityCropProductionAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "crop",
@@ -1566,6 +1592,7 @@ class CommunityCropProductionAdmin(admin.ModelAdmin):
         "crop_unit_of_measure",
         "land_unit_of_measure",
     )
+    livelihood_zone_search_field = "community__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "community__livelihood_zone_baseline__livelihood_zone__code",
@@ -1588,7 +1615,7 @@ class CommunityCropProductionAdmin(admin.ModelAdmin):
     )
 
 
-class CommunityLivestockAdmin(admin.ModelAdmin):
+class CommunityLivestockAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "livestock",
@@ -1606,6 +1633,7 @@ class CommunityLivestockAdmin(admin.ModelAdmin):
         "wet_season_milk_production",
         "dry_season_milk_production",
     )
+    livelihood_zone_search_field = "community__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "community__livelihood_zone_baseline__livelihood_zone__code",
@@ -1623,7 +1651,7 @@ class CommunityLivestockAdmin(admin.ModelAdmin):
     )
 
 
-class MarketPriceAdmin(admin.ModelAdmin):
+class MarketPriceAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "product",
@@ -1651,6 +1679,7 @@ class MarketPriceAdmin(admin.ModelAdmin):
         "high_price",
         "currency",
     )
+    livelihood_zone_search_field = "community__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "community__livelihood_zone_baseline__livelihood_zone__code",
@@ -1673,7 +1702,7 @@ class MarketPriceAdmin(admin.ModelAdmin):
     )
 
 
-class HazardAdmin(admin.ModelAdmin):
+class HazardAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "chronic_or_periodic",
@@ -1687,6 +1716,7 @@ class HazardAdmin(admin.ModelAdmin):
         "ranking",
         "hazard_category",
     )
+    livelihood_zone_search_field = "community__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "community__livelihood_zone_baseline__livelihood_zone__code",
@@ -1706,7 +1736,7 @@ class HazardAdmin(admin.ModelAdmin):
     )
 
 
-class SeasonalProductionPerformanceAdmin(admin.ModelAdmin):
+class SeasonalProductionPerformanceAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "performance_year_start_date",
@@ -1719,6 +1749,7 @@ class SeasonalProductionPerformanceAdmin(admin.ModelAdmin):
         "performance_year_end_date",
         "seasonal_performance",
     )
+    livelihood_zone_search_field = "community__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "community__livelihood_zone_baseline__livelihood_zone__code",
@@ -1733,7 +1764,7 @@ class SeasonalProductionPerformanceAdmin(admin.ModelAdmin):
     list_filter = ("community__livelihood_zone_baseline__livelihood_zone",)
 
 
-class EventAdmin(admin.ModelAdmin):
+class EventAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "event_year_start_date",
@@ -1746,6 +1777,7 @@ class EventAdmin(admin.ModelAdmin):
         "event_year_end_date",
         "description",
     )
+    livelihood_zone_search_field = "community__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "community__livelihood_zone_baseline__livelihood_zone__code",
@@ -1757,7 +1789,7 @@ class EventAdmin(admin.ModelAdmin):
     list_filter = ("community__livelihood_zone_baseline__livelihood_zone",)
 
 
-class ExpandabilityFactorAdmin(admin.ModelAdmin):
+class ExpandabilityFactorAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "livelihood_strategy",
         "wealth_group",
@@ -1779,6 +1811,7 @@ class ExpandabilityFactorAdmin(admin.ModelAdmin):
         "percentage_income",
         "percentage_expenditure",
     )
+    livelihood_zone_search_field = "wealth_group__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "livelihood_strategy__strategy_type",
         "livelihood_strategy__additional_identifier",
@@ -1802,7 +1835,7 @@ class ExpandabilityFactorAdmin(admin.ModelAdmin):
     )
 
 
-class CopingStrategyAdmin(admin.ModelAdmin):
+class CopingStrategyAdmin(LivelihoodZoneSearchMixin, admin.ModelAdmin):
     fields = (
         "community",
         "leaders",
@@ -1819,6 +1852,7 @@ class CopingStrategyAdmin(admin.ModelAdmin):
         "strategy",
         "by_value",
     )
+    livelihood_zone_search_field = "wealth_group__livelihood_zone_baseline__livelihood_zone"
     search_fields = (
         "community__full_name",
         "livelihood_strategy__strategy_type",

@@ -52,6 +52,33 @@ The URL contains the selected baseline, file, worksheet and display, so it can b
 only contains formulas if the BSS has no corrections, because `corrected_files` saves the calculated values
 when it applies corrections. Only `.xlsx` and `.xlsm` files can be displayed.
 
+## BSS Viewer
+
+The BSS Viewer (`/<lang>/viz/bss-viewer/`, linked from the Pipelines section of the admin sidebar and from
+each BSS import partition page) shows a worksheet from a baseline's BSS as a grid with Excel row numbers and
+column letters, to help diagnose pipeline failures. It requires the `common.access_dagster_ui` permission.
+
+Select a baseline by its `bss_instances` partition key, then switch between:
+
+- the *Original* file, i.e. the BSS uploaded to the Livelihood Zone Baseline, and the *Corrected* file, i.e.
+  the latest materialization of the `corrected_files` asset;
+- the *Values* saved in the file and the *Formulas*, which shows the formula instead of the value for cells
+  that have one.
+
+The URL contains the selected baseline, file, worksheet and display, so it can be shared. The corrected file
+only contains formulas if the BSS has no corrections, because `corrected_files` saves the calculated values
+when it applies corrections. Only `.xlsx` and `.xlsm` files can be displayed.
+
+On the WB, Data, Data2 and Data3 worksheets, column A and the wealth group rows 3:5 are frozen, and on the
+Summ and Exp factors worksheets column A and the wealth group row 4 are frozen, so the label and wealth group
+of each cell stay visible while scrolling. *Go to cell* scrolls to and outlines a cell reference such as
+`B12` or `$B$12` in the current worksheet; the browser's find in page searches the cells.
+
+On the Data, Data2 and Data3 worksheets, hovering over a dotted-underlined label in column A shows how the
+pipeline recognized it: the ActivityLabel status or regular expression template, and the attributes it set.
+These row sources come from the latest materialization of the `livelihood_activity_instances`,
+`other_cash_income_instances` or `wild_foods_instances` asset, so rows that the pipeline didn't use have none.
+
 ## Debugging inside Docker Containers
 
 The `LAUNCHER` environment sets a wrapper program around the Python process
