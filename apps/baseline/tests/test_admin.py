@@ -1184,6 +1184,20 @@ class LivelihoodActivityAdminTestCase(TestCase):
         self.assertIn(f'value="{self.activity1.pk}"', result_list_str)
         self.assertNotIn(f'value="{self.activity2.pk}"', result_list_str)
 
+    def test_search_by_zone_code_excludes_other_zones(self):
+        zone_code = self.livelihood_zone_baseline1.livelihood_zone.code
+        # A Season shared across zones lists every zone code in its aliases.
+        season = self.livelihood_strategy2.season
+        season.aliases = [f"a ({zone_code})"]
+        season.save()
+        url = reverse("admin:baseline_livelihoodactivity_changelist") + f"?q={zone_code}"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        result_list_str = str(BeautifulSoup(response.content, "html.parser").find(id="result_list"))
+        self.assertIn(f'value="{self.activity1.pk}"', result_list_str)
+        self.assertNotIn(f'value="{self.activity2.pk}"', result_list_str)
+        self.assertNotIn(f'value="{self.activity3.pk}"', result_list_str)
+
     def test_get_product_common_name(self):
         modeladmin = LivelihoodActivityAdmin(LivelihoodActivity, self.site)
         self.assertEqual(

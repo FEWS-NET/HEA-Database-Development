@@ -4,7 +4,7 @@ from binary_database_files.models import File
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from baseline.models import (
@@ -13,6 +13,7 @@ from baseline.models import (
     FoodPurchase,
     LivelihoodActivity,
     LivelihoodProductCategory,
+    LivelihoodZone,
     LivelihoodZoneBaseline,
     OtherCashIncome,
     OtherPurchase,
@@ -36,6 +37,29 @@ from .factories import (
     SeasonalActivityFactory,
     WealthGroupCharacteristicValueFactory,
 )
+
+
+class LivelihoodZoneCodeTestCase(SimpleTestCase):
+    """
+    Tests for the validation of LivelihoodZone.code.
+    """
+
+    def test_code_without_reserved_character(self):
+        """
+        Codes with a year suffix or a subzone identifier are valid.
+        """
+        field = LivelihoodZone._meta.get_field("code")
+        for code in ["MG16-2025", "MG16 (2025)", "NE04-DTK"]:
+            with self.subTest(code=code):
+                field.run_validators(code)
+
+    def test_code_with_reserved_character(self):
+        """
+        A code containing the reserved ~ character is rejected.
+        """
+        field = LivelihoodZone._meta.get_field("code")
+        with self.assertRaisesMessage(ValidationError, "~ is a reserved character"):
+            field.run_validators("MG16~2025")
 
 
 class LivelihoodZoneBaselineTestCase(TestCase):
