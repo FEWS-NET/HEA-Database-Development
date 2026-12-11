@@ -14,6 +14,11 @@ EXCEL_FORMULA_REFERENCE_RE = re.compile(
     r"(?::(?P<end_col>\$?[A-Z]{1,3})(?P<end_row>\$?\d+))?"
 )
 
+# A plain number stored as text, e.g. "2", " 50 ", "1.5" or "-3". Deliberately excludes the other strings that
+# float() accepts, such as "1e3", "1_000", "nan" and "inf", and the Unicode digits that str.isnumeric() accepts,
+# such as "½" and "²". A decimal comma, e.g. "2,5", is not converted either.
+NUMERIC_TEXT_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
+
 
 def name_from_class(obj):
     """
@@ -204,3 +209,19 @@ def get_errors_metadata(errors: list[str]) -> MetadataValue:
     """
     formatted_errors = [error.replace("\n", f"\n{ERROR_CONTINUATION_INDENT}") for error in errors]
     return MetadataValue.md(f'```text\n{"\n".join(formatted_errors)}\n```')
+
+
+def convert_numeric_text(value, integer: bool = False):
+    """
+    Convert a number stored as text in a BSS cell into an int or float.
+
+    Excel cells formatted as text (e.g. MG01 'Data'!BB452 containing "2") still behave as numbers in BSS formulas,
+    but are read as strings. Left as strings, values derived from them in the pipeline are silently corrupted by
+    Python sequence repetition, e.g. times_per_month 2 * months_per_year "2" gives times_per_year "22".
+    """
+    if not isinstance(value, str) or not NUMERIC_TEXT_RE.fullmatch(value.strip()):
+        return value
+    number = float(value.strip())
+    if number.is_integer():
+        return int(number)
+    return value if integer else number

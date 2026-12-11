@@ -421,6 +421,84 @@ class GetActivityLabelAttributesTestCase(TestCase):
         )
 
     @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_numeric_values_stored_as_text_are_coerced(self, mock_get_wealth_group_dataframe):
+        """
+        Test that numeric values stored as text in the BSS are converted to numbers before deriving values.
+
+        Mirrors MG01 'Data'!BB449, where the months cell holds the text "2". Without coercion,
+        times_per_month 2 * months_per_year "2" gave times_per_year "22", and unit_multiple 50 * "22" gave a
+        quantity_purchased of one hundred 2s. Text that is not numeric is left unchanged for validation to report.
+        """
+        livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
+        country = livelihood_zone_baseline.livelihood_zone.country
+        for purpose in ["MilkProduction", "ButterProduction"]:
+            SeasonFactory(country=country, purpose=purpose, aliases=["season 2"])
+        product = ClassifiedProductFactory(cpc="P23162")
+        product.aliases = ["riz"]
+        product.save()
+        get_label_attributes.cache_clear()
+        get_livelihood_activity_label_map.cache_clear()
+
+        baseline_key = list(livelihood_zone_baseline.natural_key())
+        mock_get_wealth_group_dataframe.return_value = pd.DataFrame(
+            [
+                {
+                    "bss_column": bss_column,
+                    "wealth_group_category": wealth_group_category,
+                    "community": community,
+                    "natural_key": baseline_key + [wealth_group_category, community],
+                }
+                for bss_column, wealth_group_category, community in [
+                    ("B", "BO", "Community 1"),
+                    ("C", "BO", "Community 2"),
+                ]
+            ]
+        )
+
+        dataframe = pd.DataFrame(
+            {
+                "A": [
+                    "",
+                    "",
+                    "",
+                    "HH size",
+                    "achat nourriture:",
+                    "Riz: nom mesure locale",
+                    "poids de la mesure",
+                    "nbr fois / mois",
+                    "nbr mois",
+                    "coût par mesure",
+                    "dépense",
+                ],
+                "B": ["", "", "", 7, "", "sac", 50, 2, "2", 3600, 720000],
+                "C": ["", "", "", 7, "", "sac", " 50 ", "1.5", 4, "n/a", 1080000],
+            }
+        )
+
+        output = get_instances_from_dataframe(
+            context=Mock(),
+            config=Mock(strict=False),
+            df=dataframe,
+            livelihood_zone_baseline=livelihood_zone_baseline,
+            activity_type=LIVELIHOOD_ACTIVITY,
+            num_header_rows=4,
+            partition_key="TEST001",
+        )
+
+        activities = {activity["bss_column"]: activity for activity in output.value["LivelihoodActivity"]}
+        self.assertEqual(sorted(activities), ["B", "C"])
+        self.assertEqual(activities["B"]["strategy_type"], "FoodPurchase")
+        self.assertEqual(activities["B"]["months_per_year"], 2)
+        self.assertEqual(activities["B"]["times_per_year"], 4)
+        self.assertEqual(activities["B"]["quantity_purchased"], 200)
+        self.assertEqual(activities["C"]["unit_multiple"], 50)
+        self.assertEqual(activities["C"]["times_per_month"], 1.5)
+        self.assertEqual(activities["C"]["times_per_year"], 6)
+        self.assertEqual(activities["C"]["quantity_purchased"], 300)
+        # Non-numeric text is kept so that validation reports it
+        self.assertEqual(activities["C"]["price"], "n/a")
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
     def test_butter_kcals_moved_to_milk(self, mock_get_wealth_group_dataframe):
         """
         Test that the ButterProduction kcals move to the matching MilkProduction strategy, with their row sources.
