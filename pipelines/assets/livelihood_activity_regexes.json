@@ -117,7 +117,7 @@
     ],
     [
         "other purchases?(?: \\d)?: {product_season_pattern}",
-        "OtherPurchase",
+        null,
         true,
         null
     ],

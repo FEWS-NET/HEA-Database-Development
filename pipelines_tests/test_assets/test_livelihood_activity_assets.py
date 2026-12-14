@@ -424,7 +424,8 @@ class GetActivityLabelAttributesTestCase(TestCase):
         on the later 'dépense' row, and CD17 'Data' rows 476-481, where 'Sucre' holds the kg per purchase. Only
         OtherPurchase holds the expenditure on the product row. Text for other strategy types is kept as notes,
         and numbers are reported as unrecognized rather than stored. In both cases the later 'dépense' row must
-        still provide the expenditure.
+        still provide the expenditure. Column C is a summary column, like NE05-DOS 'Data2' row 195, where a
+        placeholder 0 must not turn the 'Mil' notes into numbers, and a blank must not hide the 'Sucre' numbers.
         """
         livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
         country = livelihood_zone_baseline.livelihood_zone.country
@@ -446,7 +447,13 @@ class GetActivityLabelAttributesTestCase(TestCase):
                     "wealth_group_category": "VP",
                     "community": "Community 1",
                     "natural_key": baseline_key + ["VP", "Community 1"],
-                }
+                },
+                {
+                    "bss_column": "C",
+                    "wealth_group_category": "VP",
+                    "community": None,
+                    "natural_key": baseline_key + ["VP", ""],
+                },
             ]
         )
 
@@ -470,6 +477,7 @@ class GetActivityLabelAttributesTestCase(TestCase):
                     "Savon",
                 ],
                 "B": ["", "", "", 6, "", "Coro", 2.8, 200, 24080, 0.5, 104, 208000, "", 13000],
+                "C": ["", "", "", "", "", 0, 0, 0, 0, "", 0, 0, "", 0],
             }
         )
         context = Mock()
@@ -489,9 +497,14 @@ class GetActivityLabelAttributesTestCase(TestCase):
             {product_id: strategy["strategy_type"] for product_id, strategy in strategies.items()},
             {"R01182": "FoodPurchase", "P23511": "FoodPurchase", "P35321": "OtherPurchase"},
         )
-        activities = {activity["livelihood_strategy"][3]: activity for activity in output.value["LivelihoodActivity"]}
+        activities = {
+            activity["livelihood_strategy"][3]: activity
+            for activity in output.value["LivelihoodActivity"]
+            if activity["bss_column"] == "B"
+        }
         # FoodPurchase text is kept as notes, and the expenditure comes from the later 'dépense' row
         self.assertEqual(activities["R01182"]["extra"]["activity_notes"], "Coro")
+        self.assertNotIn("label 'Mil'", context.log.error.call_args.args[0])
         self.assertEqual(activities["R01182"]["expenditure"], 24080)
         # FoodPurchase numbers are reported, not stored, and the expenditure comes from the later 'dépense' row
         self.assertNotIn("activity_notes", activities["P23511"].get("extra", {}))

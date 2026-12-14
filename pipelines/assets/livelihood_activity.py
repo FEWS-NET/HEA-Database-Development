@@ -2134,9 +2134,11 @@ def get_instances_from_dataframe(
                     # is on a later row, so we must not use those attributes here or the later row is skipped.
                     if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
                         activity_attribute = "expenditure"
-                    elif pd.to_numeric(df.loc[row, value_columns], errors="coerce").notna().any():
+                    elif (~pd.to_numeric(df.loc[row, value_columns], errors="coerce").fillna(0).isin([0, 1])).any():
+                        # Find any numbers in the row that are not 0 or 1.
                         # Numbers come from a label that was only partly recognized, e.g. 'Tomate: quantité vendu',
                         # so leave the attribute unset and report the values, rather than hide them in the notes.
+                        # Blanks, text and placeholder 0s and 1s, e.g. from summary columns, don't count as numbers.
                         activity_attribute = None
                     else:
                         activity_attribute = "activity_notes"
