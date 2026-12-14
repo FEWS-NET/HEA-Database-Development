@@ -452,6 +452,47 @@ def original_files(context: AssetExecutionContext, config: BSSMetadataConfig, bs
     return Output(BytesIO(content), metadata=output_metadata)
 
 
+def get_previous_value_mismatch(expected_previous_value, previous_value) -> tuple | None:
+    """
+    Compare the existing value of a cell with the value that a correction expects to replace.
+
+    Returns None if the values match, otherwise a tuple of the normalized (previous_value, expected_previous_value),
+    suitable for reporting in an error message.
+    """
+    # "#N/A" is inconsistently loaded as nan, even when copied and pasted in Excel or GSheets
+    if isinstance(previous_value, (datetime.date, datetime.datetime)) or isinstance(
+        expected_previous_value, (datetime.date, datetime.datetime)
+    ):
+        # Compare both using .isoformat() so datetime values match regardless of " " vs. "T" separators
+        # (native str() vs. DjangoJSONEncoder). e.g. MW14's corrections Google Sheet has "2015-05-06T00:00:00"
+        # for WB!K$183 but the source BSS has "2015-05-06 00:00:00".
+        previous_value = (
+            previous_value.isoformat()
+            if isinstance(previous_value, (datetime.date, datetime.datetime))
+            else str(previous_value).strip()
+        )
+        expected_previous_value = (
+            expected_previous_value.isoformat()
+            if isinstance(expected_previous_value, (datetime.date, datetime.datetime))
+            else str(expected_previous_value).strip()
+        )
+    elif not isinstance(previous_value, numbers.Number):
+        previous_value = str(previous_value).strip()
+        expected_previous_value = str(expected_previous_value).strip()
+        if previous_value in ["None", "nan", "#N/A", "N/A"]:
+            previous_value = ""
+        if expected_previous_value in ["None", "nan", "#N/A", "N/A"]:
+            expected_previous_value = ""
+    elif isinstance(expected_previous_value, numbers.Number):
+        # Provide similar precisions between the Google sheet and original Excel
+        expected_previous_value = round(expected_previous_value, 6)
+        previous_value = round(previous_value, 6)
+
+    if expected_previous_value != previous_value:
+        return previous_value, expected_previous_value
+    return None
+
+
 @asset(partitions_def=bss_instances_partitions_def)
 def corrected_files(context: AssetExecutionContext, config: BSSMetadataConfig) -> Output[BytesIO]:
     """
@@ -459,46 +500,6 @@ def corrected_files(context: AssetExecutionContext, config: BSSMetadataConfig) -
     """
     partition_key = context.asset_partition_key_for_output()
     livelihood_zone_baseline = LivelihoodZoneBaseline.objects.get_by_natural_key(*partition_key.split("~")[1:])
-
-    def validate_previous_value(worksheet_name, cell_reference, expected_previous_value, previous_value):
-        """
-        Inline function to validate the existing value of a cell is the expected one, prior to correcting it.
-        """
-        # "#N/A" is inconsistently loaded as nan, even when copied and pasted in Excel or GSheets
-        if isinstance(previous_value, (datetime.date, datetime.datetime)) or isinstance(
-            expected_previous_value, (datetime.date, datetime.datetime)
-        ):
-            # Compare both using .isoformat() so datetime values match regardless of " " vs. "T" separators
-            # (native str() vs. DjangoJSONEncoder). e.g. MW14's corrections Google Sheet has "2015-05-06T00:00:00"
-            # for WB!K$183 but the source BSS has "2015-05-06 00:00:00".
-            previous_value = (
-                previous_value.isoformat()
-                if isinstance(previous_value, (datetime.date, datetime.datetime))
-                else str(previous_value).strip()
-            )
-            expected_previous_value = (
-                expected_previous_value.isoformat()
-                if isinstance(expected_previous_value, (datetime.date, datetime.datetime))
-                else str(expected_previous_value).strip()
-            )
-        elif not isinstance(previous_value, numbers.Number):
-            previous_value = str(previous_value).strip()
-            expected_previous_value = str(expected_previous_value).strip()
-            if previous_value in ["None", "nan", "#N/A", "N/A"]:
-                previous_value = ""
-            if expected_previous_value in ["None", "nan", "#N/A", "N/A"]:
-                expected_previous_value = ""
-        elif isinstance(expected_previous_value, numbers.Number):
-            # Provide similar precisions between the Google sheet and original Excel
-            expected_previous_value = round(expected_previous_value, 6)
-            previous_value = round(previous_value, 6)
-
-        if expected_previous_value != previous_value:
-            raise ValueError(
-                "Unexpected prior value in source BSS. "
-                f"BSS `{partition_key}`, cell `'{worksheet_name}'!{cell_reference}`, "
-                f"value found `{previous_value}`, expected `{expected_previous_value}`."
-            )
 
     # Find the corrections for this BSS
     corrections_df = pd.DataFrame.from_records(
@@ -558,42 +559,69 @@ def corrected_files(context: AssetExecutionContext, config: BSSMetadataConfig) -
             output_metadata.update(get_workbook_metadata(content, bss_modified))
             return Output(BytesIO(content), metadata=output_metadata)
 
-    # Apply the corrections
+    # Apply the corrections, collecting every error rather than stopping at the first one, so that all the
+    # problems with the corrections for a BSS can be fixed together before the asset is materialized again.
+    errors = []
+    is_xls = isinstance(wb, xlwt.Workbook)
+    sheet_names = xlrd_wb.sheet_names() if is_xls else wb.sheetnames
     for correction in corrections_df.itertuples():
+        worksheet_name = correction.worksheet_name
+        range_reference = f"'{worksheet_name}'!{correction.cell_range}"
+        if worksheet_name not in sheet_names:
+            errors.append(f"Correction to {range_reference}: worksheet `{worksheet_name}` not found in the BSS.")
+            continue
         try:
-            for row in rows_from_range(correction.cell_range):
-                for cell in row:
-                    if isinstance(wb, xlwt.Workbook):
-                        row, col = coordinate_to_tuple(cell)
-                        previous_value = xlrd_wb.sheet_by_name(correction.worksheet_name).cell_value(row - 1, col - 1)
-                        if (
-                            xlrd_wb.sheet_by_name(correction.worksheet_name).cell(row - 1, col - 1).ctype
-                            == xlrd.XL_CELL_ERROR
-                        ):
-                            # xlrd.error_text_from_code returns, eg, "#N/A"
-                            previous_value = xlrd.error_text_from_code[
-                                xlrd_wb.sheet_by_name(correction.worksheet_name).cell_value(row - 1, col - 1)
-                            ]
-                        validate_previous_value(
-                            correction.worksheet_name, cell, correction.previous_value, previous_value
-                        )
-                        # xlwt uses 0-based indexes, but coordinate_to_tuple uses 1-based, so offset the values
-                        wb.get_sheet(correction.worksheet_name).write(row - 1, col - 1, correction.value)
-                    else:
-                        cell = wb[correction.worksheet_name][cell]
-                        validate_previous_value(
-                            correction.worksheet_name, cell.coordinate, correction.previous_value, cell.value
-                        )
-                        cell.value = correction.value
-                        cell.comment = Comment(
-                            f"{correction.author__username} on {correction.correction_date.date().isoformat()}: {correction.comment}",  # NOQA: E501
-                            author=correction.author__username,
-                        )
+            cell_references = [cell for cells in rows_from_range(correction.cell_range) for cell in cells]
         except Exception as e:
-            raise ValueError(
-                f"Error applying correction to BSS `{partition_key}`, worksheet `{correction.worksheet_name}`, "
-                f"range `{correction.cell_range}`"
-            ) from e
+            errors.append(f"Correction to {range_reference}: invalid cell range: {e}")
+            continue
+
+        cell_errors = []
+        for cell_reference in cell_references:
+            try:
+                if is_xls:
+                    # xlwt and xlrd use 0-based indexes, but coordinate_to_tuple uses 1-based, so offset the values
+                    row, col = (index - 1 for index in coordinate_to_tuple(cell_reference))
+                    xlrd_cell = xlrd_wb.sheet_by_name(worksheet_name).cell(row, col)
+                    previous_value = xlrd_cell.value
+                    if xlrd_cell.ctype == xlrd.XL_CELL_ERROR:
+                        # xlrd.error_text_from_code returns, eg, "#N/A"
+                        previous_value = xlrd.error_text_from_code[previous_value]
+                else:
+                    cell = wb[worksheet_name][cell_reference]
+                    previous_value = cell.value
+
+                if mismatch := get_previous_value_mismatch(correction.previous_value, previous_value):
+                    cell_errors.append(
+                        f"'{worksheet_name}'!{cell_reference}: unexpected prior value in source BSS, "
+                        f"value found `{mismatch[0]}`, expected `{mismatch[1]}`."
+                    )
+                    continue
+
+                if is_xls:
+                    wb.get_sheet(worksheet_name).write(row, col, correction.value)
+                else:
+                    cell.value = correction.value
+                    cell.comment = Comment(
+                        f"{correction.author__username} on {correction.correction_date.date().isoformat()}: {correction.comment}",  # NOQA: E501
+                        author=correction.author__username,
+                    )
+            except Exception as e:
+                cell_errors.append(f"'{worksheet_name}'!{cell_reference}: {type(e).__name__}: {e}")
+
+        if len(cell_references) == 1:
+            errors.extend(f"Correction to {cell_error}" for cell_error in cell_errors)
+        elif cell_errors:
+            errors.append(
+                f"Correction to {range_reference}: {len(cell_errors)} of {len(cell_references)} cells failed:\n"
+                + "\n".join(f"  {cell_error}" for cell_error in cell_errors)
+            )
+
+    if errors:
+        raise ValueError(
+            f"Found {len(errors)} error{'s' if len(errors) != 1 else ''} applying {len(corrections_df)} corrections "
+            f"to BSS `{partition_key}`:\n" + "\n".join(errors)
+        )
 
     buffer = BytesIO()
     wb.save(buffer)
