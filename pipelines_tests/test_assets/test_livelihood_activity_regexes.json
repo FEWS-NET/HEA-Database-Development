@@ -486,6 +486,10 @@
         "unit_of_measure_id": "litres",
         "attribute": "daily_production"
     },
+    "production laitière/animal/jour - moyenne (litres)": {
+        "unit_of_measure_id": "litres",
+        "attribute": "daily_production"
+    },
     "production totale (litres)": {
         "unit_of_measure_id": "litres",
         "attribute": "quantity_produced"
@@ -581,6 +585,59 @@
     },
     "prix (fcfa)": {
         "attribute": "price"
+    },
+    "prix": {
+        "attribute": "price"
+    },
+    "quantité (nb)": {
+        "unit_of_measure_id": "ea",
+        "attribute": "quantity_produced_or_purchased"
+    },
+    "Autre culture de rente:Anacarde kg vendus": {
+        "is_start": true,
+        "product_id": "anacarde",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
+    },
+    "Autre céréal principal:Mais kg produit": {
+        "is_start": true,
+        "product_id": "mais",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_produced"
+    },
+    "Autre culture:Gombo type": {
+        "is_start": true,
+        "product_id": "gombo",
+        "attribute": "activity_notes"
+    },
+    "Viande de bœuf: quantité (kg)": {
+        "is_start": true,
+        "product_id": "viande de bœuf",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_produced_or_purchased"
+    },
+    "Autre culture de rente: Feuille de Niébé: kg vendus": {
+        "is_start": true,
+        "product_id": "feuille de niébé",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
+    },
+    "Other cashcrop: lemon": {
+        "is_start": true,
+        "product_id": "lemon",
+        "attribute": "activity_notes"
+    },
+    "Other cashcrop: kg sold": {
+        "is_start": true,
+        "product_id": "other cashcrop",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
+    },
+    "Main cashcrop:Cocoa kg sold": {
+        "is_start": true,
+        "product_id": "cocoa",
+        "unit_of_measure_id": "kg",
+        "attribute": "quantity_sold"
     },
     "diminution gros bétail (% vendus/abattu)": {
         "product_id": "gros bétail",
@@ -824,6 +881,27 @@
         "product_id": "aubergine",
         "attribute": "quantity_sold"
     },
+    "Tomate: quantité vendu": {
+        "is_start": true,
+        "product_id": "tomate",
+        "attribute": "quantity_sold"
+    },
+    "Mais saison 1: quantité vendue": {
+        "is_start": true,
+        "product_id": "mais",
+        "season": "saison 1",
+        "attribute": "quantity_sold"
+    },
+    "Okra: quantity sold": {
+        "is_start": true,
+        "product_id": "okra",
+        "attribute": "quantity_sold"
+    },
+    "Autre: quantité vendue": {
+        "is_start": true,
+        "product_id": "quantité vendue",
+        "attribute": "activity_notes"
+    },
     "quantité vendue(coton)": {
         "is_start": true,
         "product_id": "coton",
@@ -889,6 +967,11 @@
     "Maïs : nom du mesure": {
         "is_start": true,
         "product_id": "maïs",
+        "attribute": "name_of_local_measure"
+    },
+    "Thé: unité": {
+        "is_start": true,
+        "product_id": "thé",
         "attribute": "name_of_local_measure"
     },
     "mil: nom unité de mesure": {
@@ -957,39 +1040,40 @@
         "attribute": "unit_multiple"
     },
     "other purchase: date": {
-        "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "date"
     },
     "other purchase: fish": {
-        "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "fish"
     },
     "other purchase: bananas": {
-        "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "bananas"
     },
     "other purchase: dried fish": {
-        "strategy_type": "OtherPurchase",
+        "is_start": true,
+        "product_id": "dried fish"
+    },
+    "Other purchase 2: Dried fish": {
         "is_start": true,
         "product_id": "dried fish"
     },
     "other purchase: fresh fish": {
-        "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "fresh fish"
     },
     "other purchase: irish potatoes": {
-        "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "irish potatoes"
     },
     "other purchases: maize": {
-        "strategy_type": "OtherPurchase",
         "is_start": true,
         "product_id": "maize"
+    },
+    "AUTRES ACHATS :": {
+        "strategy_type": "OtherPurchase",
+        "is_start": true
     },
     "AUTRE ACHAT": {
         "strategy_type": "OtherPurchase",
@@ -1028,7 +1112,10 @@
         "attribute": "months_per_year"
     },
     "prix par unité": {
-        "attribute": "payment_per_time"
+        "attribute": "price"
+    },
+    "prix/unité": {
+        "attribute": "price"
     },
     "coût par mesure": {
         "attribute": "price"
@@ -1153,6 +1240,9 @@
     },
     "nbr de mois": {
         "attribute": "months_per_year"
+    },
+    "nb d'unités par an": {
+        "attribute": "times_per_year"
     },
     "Nbr de fois / an": {
         "attribute": "times_per_year"
@@ -1638,37 +1728,37 @@
         "is_start": true,
         "product_id": "soja",
         "season": "saison a",
-        "attribute": "income_expenditure_or_activity_notes"
+        "attribute": "expenditure_or_activity_notes"
     },
     "Soya saison B": {
         "is_start": true,
         "product_id": "soya",
         "season": "saison b",
-        "attribute": "income_expenditure_or_activity_notes"
+        "attribute": "expenditure_or_activity_notes"
     },
     "Recolte Saison A": {
         "is_start": true,
         "product_id": "recolte",
         "season": "saison a",
-        "attribute": "income_expenditure_or_activity_notes"
+        "attribute": "expenditure_or_activity_notes"
     },
     "Battage/Vannage saison B": {
         "is_start": true,
         "product_id": "battage/vannage",
         "season": "saison b",
-        "attribute": "income_expenditure_or_activity_notes"
+        "attribute": "expenditure_or_activity_notes"
     },
     "Preparation de la terre - saison a": {
         "is_start": true,
         "product_id": "preparation de la terre",
         "season": "saison a",
-        "attribute": "income_expenditure_or_activity_notes"
+        "attribute": "expenditure_or_activity_notes"
     },
     "Maize season 1": {
         "is_start": true,
         "product_id": "maize",
         "season": "season 1",
-        "attribute": "income_expenditure_or_activity_notes"
+        "attribute": "expenditure_or_activity_notes"
     },
     "Arachide saison B: nbr unités": {
         "is_start": true,
