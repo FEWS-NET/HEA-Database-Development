@@ -255,6 +255,10 @@ if not settings.DEBUG:
     # In production, wrap the catalog view in conditional get and cache_page decorators
     # cache_page needs to be the outer decorator because it sets the cache-control header,
     # which is required on the 304 response from the etag decorator.
+    # This order is only valid because the cache_page key_prefix and the ETag both come from APP_VERSION, so the cached
+    # response always matches the current ETag. cache_page returns a cached response before the etag decorator checks
+    # it, so if the ETag could change without the cache key changing, stale responses would be served. For views where
+    # they don't match, put cache_control() above condition() instead, as LivelihoodZoneBaselineViewSet.list() does.
     javascript_catalog_view = cache_page(
         60 * 60 * 24 * 30, cache="default", key_prefix=f"jsi18n-{settings.APP_VERSION}"
     )(etag(lambda request, *args, **kwargs: settings.APP_VERSION)(javascript_catalog_view))
