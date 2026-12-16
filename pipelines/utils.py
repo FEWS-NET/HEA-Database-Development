@@ -211,7 +211,7 @@ def get_errors_metadata(errors: list[str]) -> MetadataValue:
     return MetadataValue.md(f'```text\n{"\n".join(formatted_errors)}\n```')
 
 
-def convert_numeric_text(value, integer: bool = False):
+def convert_numeric_text(value: object) -> object:
     """
     Convert a number stored as text in a BSS cell into an int or float.
 
@@ -221,7 +221,5 @@ def convert_numeric_text(value, integer: bool = False):
     """
     if not isinstance(value, str) or not NUMERIC_TEXT_RE.fullmatch(value.strip()):
         return value
-    number = float(value.strip())
-    if number.is_integer():
-        return int(number)
-    return value if integer else number
+    number = float(value)
+    return int(number) if number.is_integer() else number

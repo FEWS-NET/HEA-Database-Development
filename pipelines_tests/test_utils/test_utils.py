@@ -1,7 +1,11 @@
 import pandas as pd
 from django.test import TestCase
 
-from pipelines.utils import get_formula_references, prepare_lookup
+from pipelines.utils import (
+    convert_numeric_text,
+    get_formula_references,
+    prepare_lookup,
+)
 
 
 class PrepareLookupTestCase(TestCase):
@@ -160,3 +164,30 @@ class GetFormulaReferencesTestCase(TestCase):
                 }
             ],
         )
+
+
+class ConvertNumericTextTestCase(TestCase):
+    """
+    Tests for convert_numeric_text.
+    """
+
+    def test_convert_numeric_text(self):
+        """
+        Test that plain numbers stored as text are converted, and that other text is kept for validation to report.
+        """
+        for value, expected in [
+            ("2", 2),
+            (" 50 ", 50),
+            ("1234.5", 1234.5),
+            (None, None),
+            ("n/a", "n/a"),
+            ("nan", "nan"),
+            ("inf", "inf"),
+            ("1e3", "1e3"),
+            ("½", "½"),
+            ("2,5", "2,5"),
+        ]:
+            with self.subTest(value=value):
+                result = convert_numeric_text(value)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), type(expected))

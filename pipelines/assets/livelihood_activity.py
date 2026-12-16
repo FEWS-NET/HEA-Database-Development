@@ -1273,7 +1273,7 @@ def get_instances_from_dataframe(
     strategy_type = None
     activity_attribute = None
     activity_field_names = None
-    numeric_activity_field_names = {}
+    numeric_activity_field_names = set()
     livelihood_strategy = previous_livelihood_strategy = None
     livelihood_strategies = []
     livelihood_activities = []
@@ -1932,10 +1932,9 @@ def get_instances_from_dataframe(
                 for field in model._meta.concrete_fields
                 if field.get_attname() not in activity_field_names
             ]
-            # Numeric fields, whose values must be converted to numbers if they are stored as text in the BSS, mapped to
-            # whether the field only accepts whole numbers.
+            # Numeric fields, whose values must be converted to numbers if they are stored as text in the BSS.
             numeric_activity_field_names = {
-                field.name: isinstance(field, IntegerField)
+                field.name
                 for field in model._meta.concrete_fields
                 if isinstance(field, (DecimalField, FloatField, IntegerField))
             }
@@ -2358,9 +2357,7 @@ def get_instances_from_dataframe(
                             livelihood_activities_for_strategy[i]["extra"][activity_attribute] = value
                         else:
                             if activity_attribute in numeric_activity_field_names:
-                                value = convert_numeric_text(
-                                    value, integer=numeric_activity_field_names[activity_attribute]
-                                )
+                                value = convert_numeric_text(value)
                             livelihood_activities_for_strategy[i][activity_attribute] = value
 
         except Exception as e:
