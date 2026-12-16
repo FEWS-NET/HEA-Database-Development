@@ -84,6 +84,7 @@ class CorrectedFilesTestCase(TestCase):
         worksheet.append(["Maize", 10])
         worksheet.append([None, 20])
         worksheet.append([None, 30])
+        worksheet.append([None, 40])
         content = io.BytesIO()
         workbook.save(content)
         cls.baseline = LivelihoodZoneBaselineFactory(bss=ContentFile(content.getvalue(), name="bss.xlsx"))
@@ -123,21 +124,6 @@ class CorrectedFilesTestCase(TestCase):
         worksheet = openpyxl.load_workbook(output.value)["Data"]
         self.assertEqual([worksheet[cell].value for cell in ["A1", "A2", "A3", "B1"]], ["Sorghum"] * 3 + [10])
 
-    def test_cell_errors_listed_per_range_are_limited(self):
-        """
-        Only the first 20 failed cells in a range are listed, followed by a count of the others.
-        """
-        self.add_correction("Data", "D1:D25", "Maize", "Sorghum")
-        with self.assertRaises(ValueError) as cm:
-            self.materialize()
-        lines = str(cm.exception).splitlines()
-        self.assertEqual(lines[1], "Correction to 'Data'!D1:D25: 25 of 25 cells failed:")
-        self.assertEqual(
-            lines[2], "  'Data'!D1: unexpected prior value in source BSS, value found ``, expected `Maize`."
-        )
-        self.assertEqual(len(lines), 23)
-        self.assertEqual(lines[-1], "  ... and 5 more")
-
     def test_all_errors_reported(self):
         """
         Every invalid correction is reported, not just the first one.
@@ -145,6 +131,7 @@ class CorrectedFilesTestCase(TestCase):
         self.add_correction("Data", "A1", "Maize", "Sorghum")
         self.add_correction("Data", "B1", 99, 5)
         self.add_correction("Data", "B2:B3", 20, 0)
+        self.add_correction("Data", "B4", 35, 40)
         self.add_correction("Data", "1A", "", 0)
         self.add_correction("Summ", "A1", "", 0)
         self.add_correction("Data", "A1:XFD1048576", "", 0)
@@ -153,12 +140,14 @@ class CorrectedFilesTestCase(TestCase):
             self.materialize()
         self.assertEqual(
             str(cm.exception),
-            f"Found 6 errors applying 7 corrections to BSS `{self.partition_key}`:\n"
+            f"Found 7 errors applying 8 corrections to BSS `{self.partition_key}`:\n"
             "Correction to 'Data'!1A: invalid cell range: 1A is not a valid coordinate or range\n"
             "Correction to 'Data'!A1:XFD1048576: range covers 17,179,869,184 cells, more than the 100 allowed.\n"
             "Correction to 'Data'!B1: unexpected prior value in source BSS, value found `10`, expected `99`.\n"
             "Correction to 'Data'!B2:B3: 1 of 2 cells failed:\n"
             "  'Data'!B3: unexpected prior value in source BSS, value found `30`, expected `20`.\n"
+            "Correction to 'Data'!B4: source BSS already contains the corrected value `40` "
+            "instead of the expected prior value `35`, so the correction is redundant.\n"
             "Correction to 'Data'!C:C: whole rows or columns cannot be corrected, "
             "the range must cover at most 100 cells.\n"
             "Correction to 'Summ'!A1: worksheet `Summ` not found in the BSS.",

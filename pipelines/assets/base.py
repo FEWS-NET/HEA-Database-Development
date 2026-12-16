@@ -311,18 +311,15 @@ def completed_bss_metadata(config: BSSMetadataConfig, bss_metadata) -> Output[pd
 PIPELINE_WORKSHEETS = ["Methods", "WB", "Data", "Data2", "Data3", "Summ", "Exp factors", "Graphs", "Seas Cal"]
 
 
+# The largest correction range that will be applied. A BSS worksheet has at most a few hundred rows and columns, and
+# real corrections cover at most 48 cells, so a larger range is almost certainly a mistake.
+MAX_CORRECTION_CELLS = 100
+
 # Error values from Excel and Google Sheets, in display order for the worksheet_errors metadata.
 # The worksheet_errors table always has a column for each of these, even if the error doesn't occur, and has
 # additional columns for any other error types that are found, listed alphabetically after these ones.
 # Workbooks exported from Google Sheets store the cached error values of formulas as strings rather than errors,
 # so string cells that exactly match one of these values are also counted as errors.
-# The largest correction range that will be applied. A BSS worksheet has at most a few hundred rows and columns, and
-# real corrections cover at most 48 cells, so a larger range is almost certainly a mistake.
-MAX_CORRECTION_CELLS = 100
-
-# The maximum number of failed cells to list in the error message for a single correction range.
-MAX_CORRECTION_CELL_ERRORS = 20
-
 ERROR_TYPES = ["#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NULL!", "#ERROR!"]
 
 # Error values that are not counted, because they are expected in a normal BSS. For example, the ranking formulas
@@ -614,10 +611,18 @@ def corrected_files(context: AssetExecutionContext, config: BSSMetadataConfig) -
                     previous_value = cell.value
 
                 if mismatch := get_previous_value_mismatch(correction.previous_value, previous_value):
-                    cell_errors.append(
-                        f"'{worksheet_name}'!{cell_reference}: unexpected prior value in source BSS, "
-                        f"value found `{mismatch[0]}`, expected `{mismatch[1]}`."
-                    )
+                    # A new version of a BSS often fixes the original error, making the correction redundant
+                    if get_previous_value_mismatch(correction.value, previous_value) is None:
+                        cell_errors.append(
+                            f"'{worksheet_name}'!{cell_reference}: source BSS already contains the corrected value "
+                            f"`{mismatch[0]}` instead of the expected prior value `{mismatch[1]}`, "
+                            "so the correction is redundant."
+                        )
+                    else:
+                        cell_errors.append(
+                            f"'{worksheet_name}'!{cell_reference}: unexpected prior value in source BSS, "
+                            f"value found `{mismatch[0]}`, expected `{mismatch[1]}`."
+                        )
                     continue
 
                 if is_xls:
@@ -634,12 +639,9 @@ def corrected_files(context: AssetExecutionContext, config: BSSMetadataConfig) -
         if len(cell_references) == 1:
             errors.extend(f"Correction to {cell_error}" for cell_error in cell_errors)
         elif cell_errors:
-            listed_errors = [f"  {cell_error}" for cell_error in cell_errors[:MAX_CORRECTION_CELL_ERRORS]]
-            if len(cell_errors) > MAX_CORRECTION_CELL_ERRORS:
-                listed_errors.append(f"  ... and {len(cell_errors) - MAX_CORRECTION_CELL_ERRORS:,} more")
             errors.append(
                 f"Correction to {range_reference}: {len(cell_errors)} of {len(cell_references)} cells failed:\n"
-                + "\n".join(listed_errors)
+                + "\n".join(f"  {cell_error}" for cell_error in cell_errors)
             )
 
     if errors:
