@@ -454,7 +454,6 @@ class GetActivityLabelAttributesTestCase(TestCase):
                 ]
             ]
         )
-
         dataframe = pd.DataFrame(
             {
                 "A": [
@@ -495,8 +494,103 @@ class GetActivityLabelAttributesTestCase(TestCase):
         self.assertEqual(activities["C"]["times_per_month"], 1.5)
         self.assertEqual(activities["C"]["times_per_year"], 6)
         self.assertEqual(activities["C"]["quantity_purchased"], 300)
-        # Non-numeric text is kept so that validation reports it
         self.assertEqual(activities["C"]["price"], "n/a")
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_bare_product_label_values_are_expenditure_or_activity_notes(self, mock_get_wealth_group_dataframe):
+        """
+        Test values on a row whose label only names a product for OtherPurchase and other strategy types.
+
+        Mirrors TD08 'Data' rows 460-468, where 'Mil' holds the name of the local measure and the expenditure is
+        on the later 'dépense' row, and CD17 'Data' rows 476-481, where 'Sucre' holds the kg per purchase. Only
+        OtherPurchase holds the expenditure on the product row. Text for other strategy types is kept as notes,
+        and numbers are reported as unrecognized rather than stored. In both cases the later 'dépense' row must
+        still provide the expenditure. Column C is a summary column, like NE05-DOS 'Data2' row 195, where a
+        placeholder 0 must not turn the 'Mil' notes into numbers, and a blank must not hide the 'Sucre' numbers.
+        """
+        livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
+        country = livelihood_zone_baseline.livelihood_zone.country
+        for purpose in ["MilkProduction", "ButterProduction"]:
+            SeasonFactory(country=country, purpose=purpose, aliases=["season 2"])
+        for cpc, alias in [("R01182", "mil"), ("P23511", "sucre"), ("P35321", "savon")]:
+            # The test database may already contain the product, so make sure it has the alias used in the label.
+            product = ClassifiedProductFactory(cpc=cpc)
+            product.aliases = [alias]
+            product.save()
+        get_label_attributes.cache_clear()
+        get_livelihood_activity_label_map.cache_clear()
+
+        baseline_key = list(livelihood_zone_baseline.natural_key())
+        mock_get_wealth_group_dataframe.return_value = pd.DataFrame(
+            [
+                {
+                    "bss_column": "B",
+                    "wealth_group_category": "VP",
+                    "community": "Community 1",
+                    "natural_key": baseline_key + ["VP", "Community 1"],
+                },
+                {
+                    "bss_column": "C",
+                    "wealth_group_category": "VP",
+                    "community": None,
+                    "natural_key": baseline_key + ["VP", ""],
+                },
+            ]
+        )
+        dataframe = pd.DataFrame(
+            {
+                "A": [
+                    "",
+                    "",
+                    "",
+                    "Taille du mènage",
+                    "ACHAT NOURRITURE:",
+                    "Mil",
+                    "poids du mesure",
+                    "prix (par kg)",
+                    "dépense",
+                    "Sucre",
+                    "nbr de fois / an",
+                    "dépense",
+                    "AUTRES ACHATS:",
+                    "Savon",
+                ],
+                "B": ["", "", "", 6, "", "Coro", 2.8, 200, 24080, 0.5, 104, 208000, "", 13000],
+                "C": ["", "", "", "", "", 0, 0, 0, 0, "", 0, 0, "", 0],
+            }
+        )
+        context = Mock()
+
+        output = get_instances_from_dataframe(
+            context=context,
+            config=Mock(strict=False),
+            df=dataframe,
+            livelihood_zone_baseline=livelihood_zone_baseline,
+            activity_type=LIVELIHOOD_ACTIVITY,
+            num_header_rows=4,
+            partition_key="TEST001",
+        )
+
+        strategies = {strategy["product_id"]: strategy for strategy in output.value["LivelihoodStrategy"]}
+        self.assertEqual(
+            {product_id: strategy["strategy_type"] for product_id, strategy in strategies.items()},
+            {"R01182": "FoodPurchase", "P23511": "FoodPurchase", "P35321": "OtherPurchase"},
+        )
+        activities = {
+            activity["livelihood_strategy"][3]: activity
+            for activity in output.value["LivelihoodActivity"]
+            if activity["bss_column"] == "B"
+        }
+        self.assertEqual(activities["R01182"]["extra"]["activity_notes"], "Coro")
+        self.assertNotIn("label 'Mil'", context.log.error.call_args.args[0])
+        self.assertEqual(activities["R01182"]["expenditure"], 24080)
+        self.assertNotIn("activity_notes", activities["P23511"].get("extra", {}))
+        self.assertEqual(activities["P23511"]["expenditure"], 208000)
+        self.assertIn(
+            "Found values 0.5 without an identified attribute on row 9 for label 'Sucre'",
+            context.log.error.call_args.args[0],
+        )
+        self.assertEqual(activities["P35321"]["expenditure"], 13000)
 
     @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
     def test_butter_kcals_moved_to_milk(self, mock_get_wealth_group_dataframe):
@@ -913,7 +1007,7 @@ class GetActivityLabelAttributesTestCase(TestCase):
         self.assertEqual(list(attributes_df["season"]), [season_a.name_en, season_b.name_en, season_a.name_en])
         self.assertEqual(
             list(attributes_df["attribute"]),
-            ["income_expenditure_or_activity_notes", "number_of_local_measures", "quantity_produced"],
+            ["expenditure_or_activity_notes", "number_of_local_measures", "quantity_produced"],
         )
         self.assertEqual(list(attributes_df["additional_identifier"]), ["", "", ""])
 

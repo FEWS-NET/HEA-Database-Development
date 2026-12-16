@@ -553,8 +553,12 @@ def get_livelihood_activity_regexes() -> list:
     unit_of_measure_labels = UnitOfMeasureLookup().prepare_lookup_df()["lookup_key"]
     unit_of_measure_pattern = r"(?P<unit_of_measure_id>" + "|".join(unit_of_measure_labels.map(re.escape)) + ")"
 
-    product_pattern = r"(?P<product_id>[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)"
+    # œ is outside à-ÿ, but is used in French product names, e.g. 'viande de bœuf'
+    product_pattern = r"(?P<product_id>[a-zà-ÿœ][a-zà-ÿœ1-9',/ \.\>\-\(\)]+?)"
     season_pattern = r"(?P<season>season [123abc]|saison [123abc]|[123][a-z] season|[123][a-zà-ÿ] saison|r[eé]colte principale|principale r[eé]colte|gu|deyr+?)"
+    # The separator pattern matches optional spaces, an optional colon or hyphen, and optional spaces again.
+    # I.e. all the components are optional and the pattern will match even if there are no spaces, colons, or hyphens.
+    # This is deliberate and many of the regexes rely on this flexibility to match various formats in the source data.
     separator_pattern = r" *[:-]? *"
 
     placeholder_patterns = {
@@ -569,7 +573,7 @@ def get_livelihood_activity_regexes() -> list:
         "age_gender_pattern": age_gender_pattern,
         "unit_of_measure_pattern": unit_of_measure_pattern,
         "nbr_pattern": r"(?:n[bo]?r?e?|no)\.?",
-        "quantity_sold_pattern": r"(?:(?:quantité )?vendu(?:e|s|ss|es|ses)?|sold)",
+        "quantity_sold_pattern": r"(?:(?:quantité )?vendu(?:e|s|ss|es|ses)?|(?:quantity )?sold)",
         "separator_pattern": separator_pattern,
         "name_of_local_measure_pattern": r"(?:name of (?:local )?(?:meas(?:ure)?\.?)|nom(?: (?:de la mesure(?: locale?)?|de mesure locale?|du mesure|d'unité|mesure(?: locale?)?|unité de mesure))?)",
     }
@@ -861,10 +865,10 @@ def get_all_label_attributes(
             product_labels["product_id"].notna(), "label"
         ]
         # Labels that contain just a product name or alias and weren't recognized by an Activity Label or regular
-        # expression always indicate a new Livelihood Strategy with the values in the row containing income or expenditure,
-        # depending on the Livelihood Strategy.
+        # expression always indicate a new Livelihood Strategy. The values in the row are the expenditure for
+        # OtherPurchase, and descriptive notes, such as the task, for other strategy types.
         product_labels.loc[product_labels["product_id"].notna(), "is_start"] = True
-        product_labels.loc[product_labels["product_id"].notna(), "attribute"] = "income_or_expenditure"
+        product_labels.loc[product_labels["product_id"].notna(), "attribute"] = "expenditure_or_activity_notes"
         # Copy the product labels back into the main dataframe
         all_label_attributes.update(product_labels.drop(columns=["label"]))
 
@@ -2179,27 +2183,18 @@ def get_instances_from_dataframe(
                             % (strategy_type, activity_attribute, label, row)
                         )
                         activity_attribute = None
-                elif activity_attribute == "income_or_expenditure":
-                    if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.FOOD_PURCHASE:
+                elif activity_attribute == "expenditure_or_activity_notes":
+                    # A label that only names a product holds the expenditure for OtherPurchase. For other strategy
+                    # types it holds text, such as the unit of purchase or the task, and the income or expenditure
+                    # is on a later row, so we must not use those attributes here or the later row is skipped.
+                    if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
                         activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
-                        activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
-                        activity_attribute = "income"
-                    else:
-                        errors.append(
-                            "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
-                            % (strategy_type, activity_attribute, label, row)
-                        )
+                    elif (~pd.to_numeric(df.loc[row, value_columns], errors="coerce").fillna(0).isin([0, 1])).any():
+                        # Find any numbers in the row that are not 0 or 1.
+                        # Numbers come from a label that was only partly recognized, e.g. 'Tomate: quantité vendu',
+                        # so leave the attribute unset and report the values, rather than hide them in the notes.
+                        # Blanks, text and placeholder 0s and 1s, e.g. from summary columns, don't count as numbers.
                         activity_attribute = None
-                elif activity_attribute == "income_expenditure_or_activity_notes":
-                    if livelihood_strategy["strategy_type"] in (
-                        LivelihoodStrategyType.FOOD_PURCHASE,
-                        LivelihoodStrategyType.OTHER_PURCHASE,
-                    ):
-                        activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
-                        activity_attribute = "income"
                     else:
                         activity_attribute = "activity_notes"
 
