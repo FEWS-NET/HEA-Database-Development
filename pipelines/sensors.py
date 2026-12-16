@@ -1,7 +1,15 @@
+import datetime
 import os
+import time
 
 import django
-from dagster import SensorResult, sensor
+from dagster import (
+    DefaultSensorStatus,
+    SensorEvaluationContext,
+    SensorResult,
+    SkipReason,
+    sensor,
+)
 
 from .partitions import bss_instances_partitions_def
 
@@ -12,6 +20,13 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "hea.settings.production")
 django.setup()
 
 from baseline.models import LivelihoodZoneBaseline  # NOQA: E402
+
+from .status import (  # NOQA: E402
+    REFRESH_TIME_BUDGET,
+    get_monitored_pipelines,
+    get_pipelines_to_refresh,
+    refresh_snapshots,
+)
 
 
 @sensor(minimum_interval_seconds=600)
@@ -42,3 +57,27 @@ def bss_instance_sensor(context):
     return SensorResult(
         dynamic_partitions_requests=[bss_instances_partitions_def.build_add_request(new_partitions)],
     )
+
+
+@sensor(minimum_interval_seconds=60, default_status=DefaultSensorStatus.RUNNING)
+def pipeline_status_sensor(context: SensorEvaluationContext) -> SkipReason:
+    """
+    Keeps the cached snapshots for the pipeline status dashboard up to date. It never requests runs.
+
+    Each evaluation checks whether each snapshot needs rebuilding, see `get_pipelines_to_refresh`, rebuilds those that
+    do, oldest first, until `REFRESH_TIME_BUDGET` is used, and records the time of the check in the index for the
+    dashboard. Snapshots that weren't rebuilt are still due at the next evaluation, so the sensor needs no cursor.
+    The daemon never evaluates a sensor concurrently with itself, so refreshes don't overlap.
+    """
+    timer = time.perf_counter()
+    pipelines = get_monitored_pipelines(context.repository_def.asset_graph)
+    reasons = get_pipelines_to_refresh(context.instance, pipelines, datetime.datetime.now(datetime.timezone.utc))
+    index, refreshed = refresh_snapshots(context.instance, pipelines, reasons, REFRESH_TIME_BUDGET)
+    if not reasons:
+        return SkipReason("Pipeline status snapshots are up to date")
+    message = f"Refreshed {', '.join(f'{slug} ({reasons[slug]})' for slug in refreshed)}"
+    message += f" in {time.perf_counter() - timer:.1f}s"
+    message += "".join(f"; failed {slug}: {index['errors'][slug]}" for slug in refreshed if slug in index["errors"])
+    if deferred := [slug for slug in reasons if slug not in refreshed]:
+        message += f"; deferred {', '.join(f'{slug} ({reasons[slug]})' for slug in deferred)} to the next evaluation"
+    return SkipReason(message)

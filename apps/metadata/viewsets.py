@@ -7,7 +7,7 @@ from django_filters import rest_framework as filters
 from common.fields import translation_fields
 from common.filters import CaseInsensitiveModelMultipleChoiceFilter
 from common.models import Country
-from common.viewsets import BaseModelViewSet
+from common.viewsets import BaseModelViewSet, get_visible_baselines
 from metadata.models import (
     HazardCategory,
     LivelihoodStrategyType,
@@ -100,7 +100,8 @@ class LivelihoodSystemFilter(ReferenceDataFilterSet):
             return queryset
         WealthGroup = apps.get_model("baseline", "WealthGroup")
         wealth_group_exists = WealthGroup.objects.filter(
-            livelihood_zone_baseline__primary_livelihood_system=OuterRef("pk")
+            livelihood_zone_baseline__primary_livelihood_system=OuterRef("pk"),
+            livelihood_zone_baseline__in=get_visible_baselines(self.request),
         )
         if value:
             return queryset.filter(Exists(wealth_group_exists))
@@ -115,7 +116,9 @@ class LivelihoodSystemFilter(ReferenceDataFilterSet):
         for country in value:
             country_queries |= Q(livelihoodzonebaseline__livelihood_zone__country__iso3166a2__iexact=country.iso3166a2)
 
-        return queryset.filter(country_queries).distinct()
+        return queryset.filter(
+            country_queries, livelihoodzonebaseline__in=get_visible_baselines(self.request)
+        ).distinct()
 
 
 class LivelihoodSystemViewSet(ReferenceDataViewSet):

@@ -70,6 +70,17 @@ class BaseModelViewSet(viewsets.ModelViewSet):
     pagination_class = ApiOnlyPagination
 
 
+def get_visible_baselines(request) -> QuerySet:
+    """
+    Return the Livelihood Zone Baselines that the user making the request may see.
+
+    Filters on reference data that look through baselines must use this, so that they don't
+    return a country, product or livelihood system that only appears in unpublished baselines.
+    """
+    # Use apps.get_model to avoid direct import and potential circular dependencies
+    return apps.get_model("baseline", "LivelihoodZoneBaseline").objects.for_user(request.user)
+
+
 class CountryFilterSet(filters.FilterSet):
     """
     FilterSet for the Country model.
@@ -141,7 +152,8 @@ class CountryFilterSet(filters.FilterSet):
             return queryset
         WealthGroup = apps.get_model("baseline", "WealthGroup")
         wealth_group_exists = WealthGroup.objects.filter(
-            livelihood_zone_baseline__livelihood_zone__country=OuterRef("pk")
+            livelihood_zone_baseline__livelihood_zone__country=OuterRef("pk"),
+            livelihood_zone_baseline__in=get_visible_baselines(self.request),
         )
         if value:
             return queryset.filter(Exists(wealth_group_exists))
@@ -151,13 +163,17 @@ class CountryFilterSet(filters.FilterSet):
     def filter_by_livelihood_system(self, queryset, name, value):
         if not value:
             return queryset
-        return queryset.filter(livelihoodzone__livelihoodzonebaseline__primary_livelihood_system__in=value).distinct()
+        return queryset.filter(
+            livelihoodzone__livelihoodzonebaseline__in=get_visible_baselines(self.request),
+            livelihoodzone__livelihoodzonebaseline__primary_livelihood_system__in=value,
+        ).distinct()
 
     def filter_by_strategy_type(self, queryset, name, value):
         if not value:
             return queryset
         return queryset.filter(
-            livelihoodzone__livelihoodzonebaseline__livelihood_strategies__strategy_type__in=value
+            livelihoodzone__livelihoodzonebaseline__in=get_visible_baselines(self.request),
+            livelihoodzone__livelihoodzonebaseline__livelihood_strategies__strategy_type__in=value,
         ).distinct()
 
 
@@ -374,7 +390,11 @@ class ClassifiedProductFilterSet(filters.FilterSet):
         WealthGroup = apps.get_model("baseline", "WealthGroup")
 
         # Get baseline IDs that have wealth groups
-        baselines_with_wg = WealthGroup.objects.values_list("livelihood_zone_baseline_id", flat=True).distinct()
+        baselines_with_wg = (
+            WealthGroup.objects.filter(livelihood_zone_baseline__in=get_visible_baselines(self.request))
+            .values_list("livelihood_zone_baseline_id", flat=True)
+            .distinct()
+        )
 
         if value:
             # Return products with strategies in those baselines
@@ -392,19 +412,25 @@ class ClassifiedProductFilterSet(filters.FilterSet):
                 livelihood_strategies__livelihood_zone_baseline__livelihood_zone__country__iso3166a2__iexact=country.iso3166a2
             )
 
-        return queryset.filter(country_queries).distinct()
+        return queryset.filter(
+            country_queries, livelihood_strategies__livelihood_zone_baseline__in=get_visible_baselines(self.request)
+        ).distinct()
 
     def filter_by_livelihood_system(self, queryset, name, value):
         if not value:
             return queryset
         return queryset.filter(
-            livelihood_strategies__livelihood_zone_baseline__primary_livelihood_system__in=value
+            livelihood_strategies__livelihood_zone_baseline__in=get_visible_baselines(self.request),
+            livelihood_strategies__livelihood_zone_baseline__primary_livelihood_system__in=value,
         ).distinct()
 
     def filter_by_strategy_type(self, queryset, name, value):
         if not value:
             return queryset
-        return queryset.filter(livelihood_strategies__strategy_type__in=value).distinct()
+        return queryset.filter(
+            livelihood_strategies__livelihood_zone_baseline__in=get_visible_baselines(self.request),
+            livelihood_strategies__strategy_type__in=value,
+        ).distinct()
 
     class Meta:
         """

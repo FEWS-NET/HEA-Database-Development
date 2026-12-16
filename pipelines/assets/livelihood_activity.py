@@ -53,6 +53,7 @@ import functools
 import json
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import django
@@ -115,6 +116,10 @@ WORKSHEET_MAP = {
 
 SUBTOTAL_PREFIXES = ("total", "sub-total", "subtotal", "sous-total", "revenu total", "kcal total")
 
+# Fields that are 0, rather than null, for a Baseline Wealth Group that doesn't undertake a Livelihood Strategy that
+# another Baseline Wealth Group in the BSS does undertake.
+ZERO_FILL_FIELDS = ("income", "expenditure", "percentage_kcals", "kcals_consumed")
+
 # Labels in the 'Data' worksheet that mark the start of a Livelihood Strategy whose detail is actually
 # captured on the 'Data2' or 'Data3' worksheet, e.g. 'WILD FOODS -- see worksheet Data 3'.
 # A placeholder strategy is started for the heading, but its
@@ -153,6 +158,25 @@ def _get_preview(instances: dict[str, list[dict]]) -> MetadataValue:
         for model_name, model_instances in instances.items()
     }
     return MetadataValue.md(f"```json\n{json.dumps(preview, indent=4, ensure_ascii=False)}\n```")
+
+
+def fill_zero_values_for_baseline_wealth_groups(livelihood_activities: list[dict]) -> None:
+    """
+    Set blank values to 0 in Baseline Livelihood Activities where another Baseline Wealth Group has a value.
+    """
+    baseline_activities_by_strategy = defaultdict(list)
+    for livelihood_activity in livelihood_activities:
+        if livelihood_activity["wealth_group"][3] == "":  # Baseline Wealth Groups have an empty full_name
+            baseline_activities_by_strategy[tuple(livelihood_activity["livelihood_strategy"])].append(
+                livelihood_activity
+            )
+
+    for baseline_activities in baseline_activities_by_strategy.values():
+        for field in ZERO_FILL_FIELDS:
+            if any(livelihood_activity.get(field) for livelihood_activity in baseline_activities):
+                for livelihood_activity in baseline_activities:
+                    if livelihood_activity.get(field) in (None, ""):
+                        livelihood_activity[field] = 0
 
 
 def _is_see_other_worksheet_label(label: str | None) -> bool:
@@ -340,7 +364,7 @@ def _get_completeness_dataframe(summary_df: pd.DataFrame, column: str) -> pd.Dat
     # Ignore irrelevant strategy types
     completeness_df = completeness_df[
         completeness_df["strategy_type"].isin(
-            completeness_df.groupby("strategy_type")[["recognized", "summary"]]
+            completeness_df.groupby("strategy_type", observed=False)[["recognized", "summary"]]
             .sum()
             .sum(axis=1)
             .loc[lambda x: x > 0]
@@ -359,7 +383,8 @@ def _get_completeness_dataframe(summary_df: pd.DataFrame, column: str) -> pd.Dat
     completeness_df = completeness_df.set_index(["strategy_type", "wealth_group_category"])
     completeness_df = completeness_df.unstack()
     completeness_df.loc["Total"] = completeness_df.sum()
-    completeness_df = completeness_df.stack()
+    # Drop the rows where every value is NaN
+    completeness_df = completeness_df.stack(future_stack=True).dropna(how="all")
     # Add the difference
     completeness_df["unrecognized"] = completeness_df["summary"] - completeness_df["recognized"]
     # Add the completeness percentage
@@ -527,8 +552,12 @@ def get_livelihood_activity_regexes() -> list:
     unit_of_measure_labels = UnitOfMeasureLookup().prepare_lookup_df()["lookup_key"]
     unit_of_measure_pattern = r"(?P<unit_of_measure_id>" + "|".join(unit_of_measure_labels.map(re.escape)) + ")"
 
-    product_pattern = r"(?P<product_id>[a-zà-ÿ][a-zà-ÿ1-9',/ \.\>\-\(\)]+?)"
+    # œ is outside à-ÿ, but is used in French product names, e.g. 'viande de bœuf'
+    product_pattern = r"(?P<product_id>[a-zà-ÿœ][a-zà-ÿœ1-9',/ \.\>\-\(\)]+?)"
     season_pattern = r"(?P<season>season [123abc]|saison [123abc]|[123][a-z] season|[123][a-zà-ÿ] saison|r[eé]colte principale|principale r[eé]colte|gu|deyr+?)"
+    # The separator pattern matches optional spaces, an optional colon or hyphen, and optional spaces again.
+    # I.e. all the components are optional and the pattern will match even if there are no spaces, colons, or hyphens.
+    # This is deliberate and many of the regexes rely on this flexibility to match various formats in the source data.
     separator_pattern = r" *[:-]? *"
 
     placeholder_patterns = {
@@ -543,7 +572,7 @@ def get_livelihood_activity_regexes() -> list:
         "age_gender_pattern": age_gender_pattern,
         "unit_of_measure_pattern": unit_of_measure_pattern,
         "nbr_pattern": r"(?:n[bo]?r?e?|no)\.?",
-        "quantity_sold_pattern": r"(?:(?:quantité )?vendu(?:e|s|ss|es|ses)?|sold)",
+        "quantity_sold_pattern": r"(?:(?:quantité )?vendu(?:e|s|ss|es|ses)?|(?:quantity )?sold)",
         "separator_pattern": separator_pattern,
         "name_of_local_measure_pattern": r"(?:name of (?:local )?(?:meas(?:ure)?\.?)|nom(?: (?:de la mesure(?: locale?)?|de mesure locale?|du mesure|d'unité|mesure(?: locale?)?|unité de mesure))?)",
     }
@@ -835,10 +864,10 @@ def get_all_label_attributes(
             product_labels["product_id"].notna(), "label"
         ]
         # Labels that contain just a product name or alias and weren't recognized by an Activity Label or regular
-        # expression always indicate a new Livelihood Strategy with the values in the row containing income or expenditure,
-        # depending on the Livelihood Strategy.
+        # expression always indicate a new Livelihood Strategy. The values in the row are the expenditure for
+        # OtherPurchase, and descriptive notes, such as the task, for other strategy types.
         product_labels.loc[product_labels["product_id"].notna(), "is_start"] = True
-        product_labels.loc[product_labels["product_id"].notna(), "attribute"] = "income_or_expenditure"
+        product_labels.loc[product_labels["product_id"].notna(), "attribute"] = "expenditure_or_activity_notes"
         # Copy the product labels back into the main dataframe
         all_label_attributes.update(product_labels.drop(columns=["label"]))
 
@@ -1324,6 +1353,26 @@ def get_instances_from_dataframe(
                 )
             ]
 
+            # If any Baseline Wealth Group has data for this Livelihood Strategy, then save a Livelihood Activity for
+            # every Baseline Wealth Group, so that a Wealth Group that doesn't undertake the strategy is reported as 0
+            # rather than null. The 0 values are set by fill_zero_values_for_baseline_wealth_groups() once all the
+            # strategies are finalized, because ButterProduction can still move kcals to a MilkProduction strategy.
+            baseline_wealth_groups = {
+                tuple(livelihood_activity["wealth_group"])
+                for livelihood_activity in non_empty_livelihood_activities
+                if livelihood_activity["wealth_group"][3] == ""
+            }
+            if baseline_wealth_groups and activity_type != ActivityLabel.LivelihoodActivityType.LIVELIHOOD_SUMMARY:
+                for livelihood_activity in livelihood_activities_for_strategy:
+                    wealth_group = tuple(livelihood_activity["wealth_group"])
+                    if (
+                        wealth_group[2]  # Make sure there is a Wealth Category
+                        and wealth_group[3] == ""  # Baseline Wealth Groups only
+                        and wealth_group not in baseline_wealth_groups  # Don't add a second column for a Wealth Group
+                    ):
+                        non_empty_livelihood_activities.append(livelihood_activity)
+                        baseline_wealth_groups.add(wealth_group)
+
             # Don't save Livelihood Strategies from the Data worksheet that are captured in more detail on the
             # Data2 or Data3 worksheets. These strategies have entries in the Data sheet like
             # 'Construction cash income -- see Data2'
@@ -1400,7 +1449,7 @@ def get_instances_from_dataframe(
                         try:
                             percentage_kcals = (
                                 float(livelihood_activity["percentage_kcals"])
-                                if livelihood_activity.get("percentage_kcals")
+                                if livelihood_activity.get("percentage_kcals") not in ("", None)
                                 else None
                             )
                         except (ValueError, TypeError):
@@ -1413,9 +1462,10 @@ def get_instances_from_dataframe(
                         except (ValueError, TypeError):
                             household_size_numeric = None
 
+                        # Keep a recorded 0 percentage_kcals as 0 kcals_consumed, rather than None
                         livelihood_activity["kcals_consumed"] = (
                             percentage_kcals * 2100 * 365 * household_size_numeric
-                            if percentage_kcals and household_size_numeric
+                            if percentage_kcals is not None and household_size_numeric
                             else None
                         )
 
@@ -2124,27 +2174,18 @@ def get_instances_from_dataframe(
                             % (strategy_type, activity_attribute, label, row)
                         )
                         activity_attribute = None
-                elif activity_attribute == "income_or_expenditure":
-                    if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.FOOD_PURCHASE:
+                elif activity_attribute == "expenditure_or_activity_notes":
+                    # A label that only names a product holds the expenditure for OtherPurchase. For other strategy
+                    # types it holds text, such as the unit of purchase or the task, and the income or expenditure
+                    # is on a later row, so we must not use those attributes here or the later row is skipped.
+                    if livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
                         activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_PURCHASE:
-                        activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
-                        activity_attribute = "income"
-                    else:
-                        errors.append(
-                            "Invalid strategy_type %s for attribute %s from label '%s' on row %s"
-                            % (strategy_type, activity_attribute, label, row)
-                        )
+                    elif (~pd.to_numeric(df.loc[row, value_columns], errors="coerce").fillna(0).isin([0, 1])).any():
+                        # Find any numbers in the row that are not 0 or 1.
+                        # Numbers come from a label that was only partly recognized, e.g. 'Tomate: quantité vendu',
+                        # so leave the attribute unset and report the values, rather than hide them in the notes.
+                        # Blanks, text and placeholder 0s and 1s, e.g. from summary columns, don't count as numbers.
                         activity_attribute = None
-                elif activity_attribute == "income_expenditure_or_activity_notes":
-                    if livelihood_strategy["strategy_type"] in (
-                        LivelihoodStrategyType.FOOD_PURCHASE,
-                        LivelihoodStrategyType.OTHER_PURCHASE,
-                    ):
-                        activity_attribute = "expenditure"
-                    elif livelihood_strategy["strategy_type"] == LivelihoodStrategyType.OTHER_CASH_INCOME:
-                        activity_attribute = "income"
                     else:
                         activity_attribute = "activity_notes"
 
@@ -2319,6 +2360,10 @@ def get_instances_from_dataframe(
     report_orphan_rows()
     finalize_strategy()
 
+    # Baseline Wealth Groups that don't undertake a Livelihood Strategy in the BSS have 0 values rather than null
+    if activity_type != ActivityLabel.LivelihoodActivityType.LIVELIHOOD_SUMMARY:
+        fill_zero_values_for_baseline_wealth_groups(livelihood_activities)
+
     # Augment the OtherCashIncome, WildFoodGathering, Fishing and Hunting strategies
     # from the Data2 and Data3 worksheets with additional attributes to capture what
     # section they are in and how the section subtotals are linked to the rows in the
@@ -2492,6 +2537,24 @@ def get_annotated_instances_from_dataframe(
             else:
                 summary_df[col] = pd.to_numeric(summary_df[col], errors="coerce").fillna(0)
         summary_df["wealth_group_category"] = summary_df["wealth_group"].apply(lambda x: x[2])
+
+        # A Baseline Wealth Group without any reconciled data in the Livelihood Summary is a column that was never
+        # completed in the BSS, e.g. the VP column in SO03, so it is N/A rather than 0 for every Livelihood Strategy.
+        # Therefore, remove its Livelihood Activities that don't have any values, i.e. the ones that only contain the
+        # 0 values from fill_zero_values_for_baseline_wealth_groups().
+        reconciled_wealth_group_categories = set(
+            summary_df.loc[summary_df[list(ZERO_FILL_FIELDS)].ne(0).any(axis="columns"), "wealth_group_category"]
+        )
+        output.value["LivelihoodActivity"] = [
+            livelihood_activity
+            for livelihood_activity in output.value["LivelihoodActivity"]
+            if livelihood_activity["wealth_group"][3] != ""  # Community Wealth Groups are unchanged
+            or livelihood_activity["wealth_group"][2] in reconciled_wealth_group_categories
+            or any(livelihood_activity.get(field) for field in ("quantity_produced",) + ZERO_FILL_FIELDS)
+        ]
+        output.metadata["num_livelihood_activities"] = len(output.value["LivelihoodActivity"])
+        output.metadata["preview"] = _get_preview(output.value)
+
         summary_df = (
             summary_df[
                 [

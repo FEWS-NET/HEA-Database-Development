@@ -4,7 +4,7 @@ from binary_database_files.models import File
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from baseline.models import (
@@ -13,6 +13,7 @@ from baseline.models import (
     FoodPurchase,
     LivelihoodActivity,
     LivelihoodProductCategory,
+    LivelihoodZone,
     LivelihoodZoneBaseline,
     OtherCashIncome,
     OtherPurchase,
@@ -36,6 +37,29 @@ from .factories import (
     SeasonalActivityFactory,
     WealthGroupCharacteristicValueFactory,
 )
+
+
+class LivelihoodZoneCodeTestCase(SimpleTestCase):
+    """
+    Tests for the validation of LivelihoodZone.code.
+    """
+
+    def test_code_without_reserved_character(self):
+        """
+        Codes with a year suffix or a subzone identifier are valid.
+        """
+        field = LivelihoodZone._meta.get_field("code")
+        for code in ["MG16-2025", "MG16 (2025)", "NE04-DTK"]:
+            with self.subTest(code=code):
+                field.run_validators(code)
+
+    def test_code_with_reserved_character(self):
+        """
+        A code containing the reserved ~ character is rejected.
+        """
+        field = LivelihoodZone._meta.get_field("code")
+        with self.assertRaisesMessage(ValidationError, "~ is a reserved character"):
+            field.run_validators("MG16~2025")
 
 
 class LivelihoodZoneBaselineTestCase(TestCase):
@@ -112,6 +136,18 @@ class LivelihoodZoneBaselineTestCase(TestCase):
         self.assertAlmostEqual(self.baseline._annual_kcals_cost, expected_annual_kcals_cost)
         self.assertAlmostEqual(self.baseline._get_annual_kcals_cost(), expected_annual_kcals_cost)
         self.assertAlmostEqual(self.baseline._get_annual_kcals_cost_sql(), expected_annual_kcals_cost)
+
+    def test_annual_kcals_cost_is_none_without_main_staple_price(self):
+        """
+        Test that the annual kcals cost is None, rather than an error, if the main staple has no price.
+
+        For example, the pipeline saves a Poor Baseline Livelihood Activity with 0 values and no price if the main
+        staple purchase is empty for the Poor Wealth Group in the BSS.
+        """
+        LivelihoodActivity.objects.filter(pk=self.main_staple_activity.pk).update(price=None)
+        self.baseline.save()
+        self.assertIsNone(self.baseline.annual_kcals_cost)
+        self.assertIsNone(self.baseline._get_annual_kcals_cost_sql())
 
     def _precompute_bss_content_hash(self):
         """

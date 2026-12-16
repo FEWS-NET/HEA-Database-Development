@@ -58,8 +58,8 @@ notebooks/
 static/dojo/
 
 # any node or bower installation folders
-*node_modules/*
-*bower_components/*
+node_modules/
+bower_components/
 
 # External components
 vendor/

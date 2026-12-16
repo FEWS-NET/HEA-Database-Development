@@ -1,0 +1,3 @@
+<div class="pipeline-status__bar" role="img" aria-label="{% for segment in segments %}{{ segment.status }}: {{ segment.count }}{% if not forloop.last %}, {% endif %}{% endfor %}">
+    {% for segment in segments %}<span style="width: {{ segment.percent|floatformat:"2u" }}%; background-color: {{ segment.color }}" title="{{ segment.status }}: {{ segment.count }}"></span>{% endfor %}
+</div>

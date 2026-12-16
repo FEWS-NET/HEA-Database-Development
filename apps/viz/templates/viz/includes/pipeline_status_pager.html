@@ -1,0 +1,5 @@
+{% load i18n %}{% if page.has_other_pages %}<nav class="pipeline-status__pager" aria-label="{% translate 'Pages' %}">
+    {% if urls.previous %}<a href="{{ urls.previous }}">&lsaquo; {% translate 'Previous' %}</a>{% endif %}
+    <span>{% blocktranslate with number=page.number count=page.paginator.num_pages %}Page {{ number }} of {{ count }}{% endblocktranslate %}</span>
+    {% if urls.next %}<a href="{{ urls.next }}">{% translate 'Next' %} &rsaquo;</a>{% endif %}
+</nav>{% endif %}

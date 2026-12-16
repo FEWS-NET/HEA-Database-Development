@@ -83,6 +83,7 @@ import datetime
 import json
 import os
 import re
+from collections import defaultdict
 
 import django
 import pandas as pd
@@ -121,6 +122,19 @@ from metadata.models import (  # NOQA: E402
 
 # Indexes of header rows in the Data3 dataframe (wealth_group_category, district, village)
 HEADER_ROWS = [3, 4, 5]
+
+# Numeric Wealth Characteristics where a missing value is unknown rather than 0, because they describe the Wealth
+# Group itself rather than something that households have or do, or because 0 isn't a meaningful value.
+WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS = (
+    "percentage of households",
+    "household size",
+    "percentage of female-headed households",
+    "percentage of male-headed households",
+    "number of wives per husband",
+    "typical age at marriage - boys",
+    "typical age at marriage - girls",
+    "season ranking",
+)
 
 # Section headings that are sometimes repeated in Column A of the WB worksheet and don't describe the row.
 WB_HEADING_LABELS = [
@@ -303,6 +317,61 @@ def is_zero_value(value) -> bool:
         except ValueError:
             return False
     return False
+
+
+def get_zero_summary_values(
+    wealth_group_characteristic_values: list[dict], wealth_group_categories: list[str], summary_column: str
+) -> list[dict]:
+    """
+    Return 0 Summary values for the Baseline Wealth Groups that don't have a numeric Wealth Characteristic.
+
+    The agreed reporting rule is that a Wealth Group shows 0 if it doesn't have something that is in the BSS, and
+    N/A if it isn't in the BSS at all.
+
+    The main loop in wealth_characteristic_instances() skips zero and blank cells for numeric Wealth
+    Characteristics, because hidden rows with a copied-down label contain zeros that would duplicate the real values.
+    This function then adds the 0 values if any Baseline Wealth Group has a Summary value for
+    a Wealth Characteristic (and product), then each of the other `wealth_group_categories` gets a Summary value of
+    0. The min_value and max_value are also 0 if the existing Summary values have a range.
+    WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS are excluded.
+    """
+    summary_values_by_characteristic = defaultdict(dict)
+    for wealth_group_characteristic_value in wealth_group_characteristic_values:
+        if (
+            wealth_group_characteristic_value["reference_type"]
+            == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY
+            and wealth_group_characteristic_value.get("wealth_characteristic__variable_type")
+            == WealthCharacteristic.VariableType.NUM
+            and wealth_group_characteristic_value["wealth_characteristic_id"]
+            not in WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS
+        ):
+            characteristic = (
+                wealth_group_characteristic_value["wealth_characteristic_id"],
+                wealth_group_characteristic_value.get("product_id") or "",
+            )
+            wealth_group_category = wealth_group_characteristic_value["wealth_group"][2]
+            summary_values_by_characteristic[characteristic][wealth_group_category] = wealth_group_characteristic_value
+
+    zero_values = []
+    for summary_values in summary_values_by_characteristic.values():
+        has_range = any(
+            str(summary_value.get(field) or "").strip()
+            for summary_value in summary_values.values()
+            for field in ["min_value", "max_value"]
+        )
+        template = next(iter(summary_values.values()))
+        for wealth_group_category in wealth_group_categories:
+            if wealth_group_category in summary_values:
+                continue
+            zero_value = {key: value for key, value in template.items() if key != "bss_row"}
+            zero_value["wealth_group"] = template["wealth_group"][:2] + [wealth_group_category, ""]
+            zero_value["natural_key"] = zero_value["wealth_group"][:3] + template["natural_key"][3:]
+            zero_value["value"] = 0
+            zero_value["min_value"] = 0 if has_range else ""
+            zero_value["max_value"] = 0 if has_range else ""
+            zero_value["bss_column"] = summary_column
+            zero_values.append(zero_value)
+    return zero_values
 
 
 @asset(partitions_def=bss_instances_partitions_def, io_manager_key="json_io_manager")
@@ -566,6 +635,25 @@ def wealth_characteristic_instances(
                         "Unhandled error in %s processing cell 'WB'!%s%s" % (partition_key, column, row)
                     ) from e
 
+    # Baseline Wealth Groups that don't have a numeric Wealth Characteristic in the BSS have a 0 value rather than none.
+    # A Wealth Group without any Summary values was never completed in the BSS, so it is N/A rather than 0.
+    # The WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS don't count, because they are often filled in from the wealth
+    # breakdown for a Wealth Group that wasn't interviewed, e.g. P-FHH in ML01 2023-06-30.
+    summary_wealth_group_categories = {
+        value["wealth_group"][2]
+        for value in wealth_group_characteristic_values
+        if value["reference_type"] == WealthGroupCharacteristicValue.CharacteristicReference.SUMMARY
+        and value["wealth_characteristic_id"] not in WEALTH_GROUP_ATTRIBUTE_CHARACTERISTICS
+    }
+    wealth_group_categories = [
+        category
+        for category in dict.fromkeys(wealth_group_df["wealth_group_category"].dropna())
+        if category in summary_wealth_group_categories
+    ]
+    wealth_group_characteristic_values += get_zero_summary_values(
+        wealth_group_characteristic_values, wealth_group_categories, df.columns[-3]
+    )
+
     # Build the Wealth Group dataframe that will be used to create the Wealth Group instances
     # A Wealth Group is the intersection of a Wealth Group Category and a Community (including a null Community for
     # a Baseline Wealth Group containing the summary values).
@@ -596,6 +684,12 @@ def wealth_characteristic_instances(
             "",
         ]
     )
+    # Now that the Baseline Wealth Groups have been identified, drop the columns that have a Wealth Group Category
+    # but no Community name. These are unused template interview columns (e.g. SO03 'WB'!M:T for VP), or separator
+    # columns that repeat the Wealth Group Category. The loop above doesn't create any Wealth Group Characteristic
+    # Values for these columns, and if we kept them they would share the natural key of the Baseline Wealth Group
+    # (which also has a blank full_name) and create duplicate Wealth Groups.
+    wealth_group_df = wealth_group_df[wealth_group_df["full_name"] != ""]
     wealth_group_df = pd.concat(
         [
             wealth_group_df,
@@ -669,13 +763,33 @@ def wealth_characteristic_instances(
     summary_df.iloc[4, 0] = "income"
     summary_df.iloc[5, 0] = "expenditure"
 
+    # Find the Wealth Group for each column in the Data worksheet, keeping only the columns that identify a single
+    # Wealth Group, so that the merge with the wealth_group_df below doesn't create duplicate Wealth Groups.
+    # This drops unused template interview columns that have a Wealth Group Category in Row 3 but no Community
+    # name (e.g. SO03 'Data'!B:I for VP), which would otherwise all match the Baseline Wealth Group.
+    data_wealth_group_df = get_wealth_group_dataframe(summary_df, livelihood_zone_baseline, "Data", partition_key)
+    data_wealth_group_df = data_wealth_group_df[data_wealth_group_df["wealth_group_category"].notnull()]
+    is_community_column = data_wealth_group_df["full_name"] != ""
+    row_3_labels = summary_df.loc[3]
+    is_summary_column = ~is_community_column & data_wealth_group_df["bss_column"].map(
+        lambda column: not (
+            isinstance(row_3_labels.get(column), str)
+            and row_3_labels.get(column).strip()
+            and wealthgroupcategorylookup.get(row_3_labels.get(column))
+        )
+    )
+    data_wealth_group_df = pd.concat(
+        [
+            data_wealth_group_df[is_community_column],
+            data_wealth_group_df[is_summary_column].drop_duplicates(subset="wealth_group_category"),
+        ]
+    )
+
     # Now transpose the dataframe and then join it to the wealth groups so we can access
     # the real full_name and wealth_category
     summary_df = pd.merge(
         summary_df.set_index("A").transpose(),
-        get_wealth_group_dataframe(summary_df, livelihood_zone_baseline, "Data", partition_key).set_index(
-            "bss_column"
-        ),
+        data_wealth_group_df.set_index("bss_column"),
         left_index=True,
         right_index=True,
     )

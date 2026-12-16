@@ -1,9 +1,12 @@
+import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from bs4 import BeautifulSoup
+from django.contrib import admin
 from django.contrib.admin.sites import AdminSite
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Permission, User
+from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase
@@ -30,6 +33,7 @@ from baseline.admin import (
     WealthGroupAdmin,
     WealthGroupCharacteristicValueAdmin,
 )
+from baseline.mixins import VisibleBaselineAdminMixin
 from baseline.models import (
     CommunityCropProduction,
     CommunityLivestock,
@@ -37,8 +41,10 @@ from baseline.models import (
     LivelihoodActivity,
     LivelihoodActivityScenario,
     LivelihoodProductCategory,
+    LivelihoodZone,
     LivelihoodZoneBaseline,
     LivelihoodZoneBaselineCorrection,
+    SourceOrganization,
     WealthGroup,
 )
 from baseline.tests.factories import (
@@ -66,7 +72,9 @@ from baseline.tests.factories import (
 from common.tests.factories import (
     ClassifiedProductFactory,
     CurrencyFactory,
+    GroupFactory,
     UnitOfMeasureFactory,
+    UserFactory,
 )
 from metadata.models import LivelihoodStrategyType, WealthGroupCategory
 from metadata.tests.factories import (
@@ -166,6 +174,18 @@ class LivelihoodZoneAdminTestCase(TestCase):
         self.assertNotContains(response, self.livelihood_zone2.name)
 
 
+def square_geojson_geometry(x: float, y: float, size: float = 1.0) -> dict:
+    """
+    Return a GeoJSON Polygon geometry for a square with its lower-left corner at (x, y).
+
+    Used to build small, valid test geographies.
+    """
+    return {
+        "type": "Polygon",
+        "coordinates": [[[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]],
+    }
+
+
 class LivelihoodZoneBaselineAdminTestCase(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -215,6 +235,10 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         activate("en")
         cls.url = reverse("admin:baseline_livelihoodzonebaseline_changelist")
         cls.site = AdminSite()
+        cls.baseline_without_geography = LivelihoodZoneBaselineFactory(geography=None)
+        cls.baseline_with_geography = LivelihoodZoneBaselineFactory(
+            geography=MultiPolygon(Polygon.from_bbox((40, 5, 41, 6)), srid=4326)
+        )
 
     def setUp(self):
         self.client.login(username="admin", password="admin")
@@ -227,6 +251,7 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
     def test_changelist_queryset_eager_loads_bss_metadata(self):
         admin_instance = LivelihoodZoneBaselineAdmin(LivelihoodZoneBaseline, self.site)
         request = RequestFactory().get(self.url)
+        request.user = User.objects.get(username="admin")
 
         with CaptureQueriesContext(connection) as queries:
             baselines = list(
@@ -411,6 +436,105 @@ class LivelihoodZoneBaselineAdminTestCase(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertTrue(LivelihoodZoneBaseline.objects.all().count(), current_count + 1)
         self.assertTrue(LivelihoodZoneBaseline.objects.filter(livelihood_zone=livelihood_zone).exists())
+
+    def change_url(self, baseline: LivelihoodZoneBaseline) -> str:
+        """
+        Return the admin change URL for a baseline.
+        """
+        return reverse("admin:baseline_livelihoodzonebaseline_change", args=[baseline.pk])
+
+    def change_form_data(self, baseline: LivelihoodZoneBaseline, **extra) -> dict:
+        """
+        Return POST data for the admin change form that preserves the baseline's existing values.
+        """
+        data = {
+            "name_en": baseline.name_en,
+            "livelihood_zone": baseline.livelihood_zone_id,
+            "primary_livelihood_system": baseline.primary_livelihood_system_id,
+            "source_organization": baseline.source_organization_id,
+            "bss_language": baseline.bss_language,
+            "currency": baseline.currency_id,
+            "reference_year_start_date": baseline.reference_year_start_date.isoformat(),
+            "reference_year_end_date": baseline.reference_year_end_date.isoformat(),
+            "population_source": baseline.population_source,
+            "population_estimate": baseline.population_estimate,
+            "corrections-TOTAL_FORMS": "0",
+            "corrections-INITIAL_FORMS": "0",
+            "corrections-MIN_NUM_FORMS": "0",
+            "corrections-MAX_NUM_FORMS": "1000",
+        }
+        data.update(extra)
+        return data
+
+    def assert_extent(self, baseline: LivelihoodZoneBaseline, expected: tuple[float, ...]):
+        """
+        Assert that the baseline's saved geography has the expected extent, allowing for reprojection drift.
+        """
+        baseline.refresh_from_db()
+        for actual_value, expected_value in zip(baseline.geography.extent, expected, strict=True):
+            self.assertAlmostEqual(actual_value, expected_value, places=9)
+
+    def assert_saved(self, response):
+        """
+        Assert that the change form was saved, showing the form errors if it was not.
+        """
+        if response.status_code != 302:
+            self.fail(f"Change form was not saved: {response.context['adminform'].form.errors.as_data()}")
+
+    def upload(self, baseline: LivelihoodZoneBaseline, geojson_text: str):
+        """
+        Post the admin change form for a baseline with a GeoJSON file upload.
+        """
+        geojson_file = SimpleUploadedFile("zone.geojson", geojson_text.encode(), content_type="application/geo+json")
+        return self.client.post(
+            self.change_url(baseline), self.change_form_data(baseline, geography_geojson_file=geojson_file)
+        )
+
+    def test_upload_geojson_file_sets_geography(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(30, 10)},
+                {"type": "Feature", "properties": {}, "geometry": square_geojson_geometry(35, 10)},
+            ],
+        }
+        self.assert_saved(self.upload(self.baseline_without_geography, json.dumps(geojson)))
+        self.baseline_without_geography.refresh_from_db()
+        self.assertIsInstance(self.baseline_without_geography.geography, MultiPolygon)
+        self.assertEqual(self.baseline_without_geography.geography.num_geom, 2)
+        self.assert_extent(self.baseline_without_geography, (30.0, 10.0, 36.0, 11.0))
+
+    def test_upload_in_other_crs_replaces_geography_in_wgs84(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::3857"}},
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": square_geojson_geometry(3339584.72, 1118889.97, 111319.49),
+                }
+            ],
+        }
+        self.assert_saved(self.upload(self.baseline_with_geography, json.dumps(geojson)))
+        self.baseline_with_geography.refresh_from_db()
+        min_x, min_y, max_x, max_y = self.baseline_with_geography.geography.extent
+        self.assertAlmostEqual(min_x, 30, places=3)
+        self.assertAlmostEqual(min_y, 10, places=3)
+        self.assertAlmostEqual(max_x, 31, places=3)
+
+    def test_invalid_upload_shows_error_and_keeps_geography(self):
+        invalid_uploads = {
+            "not polygons": json.dumps({"type": "Point", "coordinates": [30, 10]}),
+            # GDAL would otherwise open this as a file path
+            "not a JSON object": "/etc/hosts",
+        }
+        for description, geojson_text in invalid_uploads.items():
+            with self.subTest(description):
+                response = self.upload(self.baseline_with_geography, geojson_text)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("geography_geojson_file", response.context["adminform"].form.errors)
+                self.assert_extent(self.baseline_with_geography, (40.0, 5.0, 41.0, 6.0))
 
 
 class LivelihoodStrategyAdminTestCase(TestCase):
@@ -1067,6 +1191,20 @@ class LivelihoodActivityAdminTestCase(TestCase):
         self.assertIn(f'value="{self.activity1.pk}"', result_list_str)
         self.assertNotIn(f'value="{self.activity2.pk}"', result_list_str)
 
+    def test_search_by_zone_code_excludes_other_zones(self):
+        zone_code = self.livelihood_zone_baseline1.livelihood_zone.code
+        # A Season shared across zones lists every zone code in its aliases.
+        season = self.livelihood_strategy2.season
+        season.aliases = [f"a ({zone_code})"]
+        season.save()
+        url = reverse("admin:baseline_livelihoodactivity_changelist") + f"?q={zone_code}"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        result_list_str = str(BeautifulSoup(response.content, "html.parser").find(id="result_list"))
+        self.assertIn(f'value="{self.activity1.pk}"', result_list_str)
+        self.assertNotIn(f'value="{self.activity2.pk}"', result_list_str)
+        self.assertNotIn(f'value="{self.activity3.pk}"', result_list_str)
+
     def test_get_product_common_name(self):
         modeladmin = LivelihoodActivityAdmin(LivelihoodActivity, self.site)
         self.assertEqual(
@@ -1191,3 +1329,123 @@ class WealthGroupCharacteristicValueAdminTestCase(TestCase):
                 result_list_str = str(result_list)
                 self.assertIn(str(filter_value[0]), result_list_str)
                 self.assertNotIn(str(filter_value[1]), result_list_str)
+
+
+class VisibleBaselineAdminTestCase(TestCase):
+    """
+    Test that the Admin hides unpublished Livelihood Zone Baselines and their related data from staff users.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        """
+        Create published, future-dated and undated baselines with related data, and users with different access.
+        """
+        today = datetime.now(timezone.utc).date()
+        published_baselines = [
+            LivelihoodZoneBaselineFactory(publication_date=today - timedelta(days=365)),
+            LivelihoodZoneBaselineFactory(publication_date=today),
+        ]
+        cls.unpublished_baseline = LivelihoodZoneBaselineFactory(publication_date=None)
+        future_baseline = LivelihoodZoneBaselineFactory(publication_date=today + timedelta(days=30))
+        cls.published_ids = {baseline.pk for baseline in published_baselines}
+        cls.all_ids = cls.published_ids | {cls.unpublished_baseline.pk, future_baseline.pk}
+        for baseline in [*published_baselines, cls.unpublished_baseline, future_baseline]:
+            # Also creates a Community, Wealth Group and Livelihood Strategy for each baseline
+            WealthGroupCharacteristicValueFactory(wealth_group__livelihood_zone_baseline=baseline)
+            KeyParameterFactory(livelihood_strategy__livelihood_zone_baseline=baseline)
+            CommunityCropProductionFactory(community__livelihood_zone_baseline=baseline)
+
+        # Staff users that can view all baseline data, but not unpublished baselines
+        view_permissions = Permission.objects.filter(
+            content_type__app_label="baseline", codename__startswith="view_"
+        ).exclude(codename="view_unpublished_livelihoodzonebaseline")
+        cls.staff_user, cls.baseline_preview_user, cls.organization_preview_user = [
+            UserFactory(is_superuser=False, is_staff=True) for _ in range(3)
+        ]
+        for user in [cls.staff_user, cls.baseline_preview_user, cls.organization_preview_user]:
+            user.user_permissions.add(*view_permissions)
+        # Preview access to one unpublished baseline directly, and to the other through its source organization
+        cls.unpublished_baseline.preview_groups.add(GroupFactory())
+        cls.baseline_preview_user.groups.add(*cls.unpublished_baseline.preview_groups.all())
+        future_baseline.source_organization.preview_groups.add(GroupFactory())
+        cls.organization_preview_user.groups.add(*future_baseline.source_organization.preview_groups.all())
+        cls.superuser = UserFactory(is_superuser=True, is_staff=True)
+        cls.visible_ids = {
+            cls.staff_user: cls.published_ids,
+            cls.baseline_preview_user: cls.published_ids | {cls.unpublished_baseline.pk},
+            cls.organization_preview_user: cls.published_ids | {future_baseline.pk},
+            cls.superuser: cls.all_ids,
+        }
+
+    def get_baseline_ids(self, model_admin, user) -> set[int]:
+        """
+        Return the ids of the baselines that the rows in the admin queryset belong to.
+        """
+        request = RequestFactory().get("/")
+        request.user = user
+        lookup = model_admin.baseline_lookup
+        path = lookup if lookup == "pk" else f"{lookup}__pk"
+        return set(model_admin.get_queryset(request).values_list(path, flat=True))
+
+    def test_users_only_see_published_baselines_and_their_previews(self):
+        """
+        Staff users only see published baselines and those they can preview, while superusers see everything.
+        """
+        baseline_model_admins = [
+            model_admin
+            for model, model_admin in admin.site._registry.items()
+            if model._meta.app_label == "baseline" and model not in (SourceOrganization, LivelihoodZone)
+        ]
+        for model_admin in baseline_model_admins:
+            self.assertIsInstance(model_admin, VisibleBaselineAdminMixin, type(model_admin).__name__)
+            superuser_ids = self.get_baseline_ids(model_admin, self.superuser)
+            if model_admin.model in (LivelihoodZoneBaseline, WealthGroup, KeyParameter, CommunityCropProduction):
+                self.assertEqual(superuser_ids, self.all_ids)
+            for user, visible_ids in self.visible_ids.items():
+                with self.subTest(model_admin=type(model_admin).__name__, user=user.username):
+                    # Each user sees exactly the part of what superusers see that belongs to their visible baselines
+                    self.assertEqual(self.get_baseline_ids(model_admin, user), superuser_ids & visible_ids)
+
+        # The changelist, change and home pages behave the same way
+        changelist_url = reverse("admin:baseline_livelihoodzonebaseline_changelist")
+        change_url = reverse("admin:baseline_livelihoodzonebaseline_change", args=[self.unpublished_baseline.pk])
+        self.client.force_login(self.staff_user)
+        response = self.client.get(changelist_url)
+        self.assertEqual({obj.pk for obj in response.context["cl"].result_list}, self.published_ids)
+        # The Admin redirects to the index page when the object is not in the queryset
+        self.assertRedirects(self.client.get(change_url), reverse("admin:index"))
+        # The dashboard stats count one Wealth Group Characteristic Value per baseline
+        self.assertEqual(self.get_dashboard_stats()[:2], ["2", "2"])
+        self.client.force_login(self.baseline_preview_user)
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+        self.assertEqual(self.get_dashboard_stats()[:2], ["3", "3"])
+        self.client.force_login(self.superuser)
+        response = self.client.get(changelist_url)
+        self.assertEqual({obj.pk for obj in response.context["cl"].result_list}, self.all_ids)
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+        self.assertEqual(self.get_dashboard_stats()[:2], ["4", "4"])
+
+    def get_dashboard_stats(self) -> list[str]:
+        """
+        Return the numbers shown in the dashboard stats bar on the Admin home page for the logged-in user.
+        """
+        response = self.client.get(reverse("admin:index"))
+        soup = BeautifulSoup(response.content, "html.parser")
+        return [stat.get_text(strip=True) for stat in soup.select(".dashboard-stats .stat-number")]
+
+    def test_activity_subclass_form_only_accepts_visible_baselines(self):
+        """
+        Test that the change form for a Livelihood Activity subclass only accepts visible Wealth Groups and Strategies.
+
+        LivelihoodActivityAdmin.get_form uses a different form for each subclass, which must still exclude the
+        Wealth Groups and Livelihood Strategies of hidden baselines from the choices it validates against.
+        """
+        request = RequestFactory().get("/")
+        request.user = self.staff_user
+        form_class = admin.site.get_model_admin(LivelihoodActivity).get_form(request, MilkProductionFactory())
+        for field in ("wealth_group", "livelihood_strategy"):
+            with self.subTest(field=field):
+                choices = form_class.base_fields[field].queryset
+                self.assertTrue(choices.filter(livelihood_zone_baseline__in=self.published_ids).exists())
+                self.assertFalse(choices.filter(livelihood_zone_baseline=self.unpublished_baseline).exists())

@@ -23,6 +23,7 @@ from baseline.autocomplete import (
     LivelihoodZoneBaselineAutocomplete,
     WealthGroupAutocomplete,
 )
+from baseline.views import serve_database_file
 from baseline.viewsets import (
     BaselineLivelihoodActivityViewSet,
     BaselineSeasonalActivityOccurrenceViewSet,
@@ -210,8 +211,9 @@ urlpatterns = [
         LivelihoodStrategyAutocomplete.as_view(),
         name="livelihoodstrategy-autocomplete",
     ),
-    # Database Files
-    path("", include("binary_database_files.urls")),
+    # Database Files, served only to users who may see the file's baseline. Replaces binary_database_files.urls,
+    # keeping its URL name, which DATABASE_FILES_URL_METHOD uses to build the file URLs.
+    re_path(r"^files/(?P<name>.+)$", serve_database_file, name="database_file"),
     # API
     path("api/", include(router.urls)),
     path("api-auth/", include("rest_framework.urls", namespace="rest_framework")),

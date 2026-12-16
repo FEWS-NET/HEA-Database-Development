@@ -8,11 +8,12 @@ import numbers
 
 from binary_database_files.models import File
 from django.conf import settings
+from django.contrib.auth.models import Group
 from django.contrib.gis.db import models
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
-from django.core.validators import MaxValueValidator, MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db.models import (
     Case,
     Count,
@@ -94,6 +95,13 @@ class SourceOrganization(common_models.Model):
     name = common_models.NameField(max_length=200, unique=True)
     full_name = common_models.NameField(verbose_name=_("full name"), max_length=300, unique=True)
     description = common_models.DescriptionField()
+    preview_groups = models.ManyToManyField(
+        Group,
+        blank=True,
+        related_name="preview_source_organizations",
+        verbose_name=_("Preview Groups"),
+        help_text=_("Groups that can see this organization's baselines before their publication date"),
+    )
 
     objects = SourceOrganizationManager()
 
@@ -149,9 +157,18 @@ class LivelihoodZone(common_models.Model):
     so that we can distinguish, for example, between NG01-2012 and NG01-2017.
     """
 
+    RESERVED_CODE_CHARACTER = "~"
+
     code = models.CharField(
         max_length=25,
         primary_key=True,
+        validators=[
+            RegexValidator(
+                regex=RESERVED_CODE_CHARACTER,
+                inverse_match=True,
+                message=_("~ is a reserved character and cannot be used in a code. Use - instead, e.g. MG16-2025."),
+            )
+        ],
         verbose_name=_("code"),
         help_text=_("Primary identifier for the Livelihood Zone"),
     )
@@ -215,10 +232,46 @@ class LivelihoodZone(common_models.Model):
         identifier = ["code"]
 
 
+# Grants access to all unpublished baselines, see LivelihoodZoneBaselineQuerySet.for_user
+VIEW_UNPUBLISHED_PERMISSION = "baseline.view_unpublished_livelihoodzonebaseline"
+
+
 class LivelihoodZoneBaselineQuerySet(models.QuerySet):
     """
     QuerySet for LivelihoodZoneBaseline that provides temporal filtering methods.
     """
+
+    def published(self):
+        """
+        Return the baselines that have been published, i.e. that have a publication date of today or earlier.
+        """
+        return self.filter(publication_date__lte=datetime.datetime.now(datetime.timezone.utc).date())
+
+    def for_user(self, user):
+        """
+        Return only the baselines this user may see.
+
+        That is the published ones, plus unpublished ones granted globally by the
+        `baseline.view_unpublished_livelihoodzonebaseline` permission, or through a preview group for the baseline
+        or for its source organization.
+        """
+        if user.has_perm(VIEW_UNPUBLISHED_PERMISSION):
+            return self
+        visible = Q(publication_date__lte=datetime.datetime.now(datetime.timezone.utc).date())
+        if user.is_authenticated:
+            visible |= Q(preview_groups__user=user) | Q(source_organization__preview_groups__user=user)
+        # The subquery avoids the duplicate rows that filtering on the many-to-many relationships would create
+        return self.filter(pk__in=self.model.objects.filter(visible).values("pk"))
+
+    def has_unpublished_for_user(self, user) -> bool:
+        """
+        Return True if this user can see any baseline that has not been published yet.
+
+        When it returns False, the user sees the same baselines as an anonymous user, so their API responses can be
+        cached and shared.
+        """
+        published = self.published().values("pk")
+        return self.for_user(user).exclude(pk__in=published).exists()
 
     def with_baseline_average_household_size(self):
         """
@@ -303,7 +356,7 @@ class LivelihoodZoneBaselineManager(common_models.IdentifierManager.from_queryse
 
 class LivelihoodZoneBaseline(common_models.Model):
     """
-    An HEA Baseline for a LivelihoodZone in a given reference year.
+    An HEA Baseline for a Livelihood Zone in a given reference year.
 
     Each LivelihoodZoneVersion contains the uploaded BSS that was used to
     create it.
@@ -455,6 +508,13 @@ class LivelihoodZoneBaseline(common_models.Model):
         blank=True,
         verbose_name=_("Publication Date"),
         help_text=_("The day that the baseline was published"),
+    )
+    preview_groups = models.ManyToManyField(
+        Group,
+        blank=True,
+        related_name="preview_livelihood_zone_baselines",
+        verbose_name=_("Preview Groups"),
+        help_text=_("Groups that can see this baseline before its publication date"),
     )
     # Although different organizations may choose to use alternate sources of
     # population data when conducting outcome analysis, it is common for the
@@ -622,6 +682,10 @@ class LivelihoodZoneBaseline(common_models.Model):
             # Cannot calculate without household size
             return None
 
+        if poor_main_staple_category.baseline_livelihood_activity.price is None:
+            # Cannot calculate without the main staple price, e.g. if the Poor Livelihood Activity is empty in the BSS
+            return None
+
         poor_survival_other_food = (
             LivelihoodProductCategory.objects.filter(
                 basket=LivelihoodProductCategory.ProductBasket.SURVIVAL_OTHER_FOOD,
@@ -634,10 +698,15 @@ class LivelihoodZoneBaseline(common_models.Model):
                 total_expenditure=Sum("allocated_expenditure"),
             )
         )
-        main_staple_kcals_per_unit = poor_main_staple_category.baseline_livelihood_activity.extra.get(
-            "product__kcals_per_unit",
-            poor_main_staple_category.baseline_livelihood_activity.livelihood_strategy.product.kcals_per_unit,
+        # Use the kcals_per_unit from the BSS if there is one, otherwise the standard value for the product,
+        # consistent with the get_annual_kcals_cost() database function
+        main_staple_kcals_per_unit = (
+            poor_main_staple_category.baseline_livelihood_activity.extra.get("product__kcals_per_unit")
+            or poor_main_staple_category.baseline_livelihood_activity.livelihood_strategy.product.kcals_per_unit
         )
+        if not main_staple_kcals_per_unit:
+            # Cannot calculate without the main staple kcals_per_unit
+            return None
         main_staple_percentage_kcals_required = 1 - (poor_survival_other_food["total_percentage_kcals"] or 0)
         main_staple_cost = (
             2100  # kcals per person per day
@@ -726,6 +795,12 @@ class LivelihoodZoneBaseline(common_models.Model):
     class Meta:
         verbose_name = _("Livelihood Zone Baseline")
         verbose_name_plural = _("Livelihood Zone Baselines")
+        permissions = [
+            (
+                "view_unpublished_livelihoodzonebaseline",
+                _("Can view unpublished Livelihood Zone Baselines and their related data"),
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=("livelihood_zone", "reference_year_end_date"),
@@ -776,10 +851,10 @@ class LivelihoodZoneBaselineCorrectionManager(common_models.IdentifierManager):
 
 class LivelihoodZoneBaselineCorrection(common_models.Model):
     """
-    Represents a correction entry for a livelihood zone baseline.
-    Each correction stores information about the changed data,
-    including the worksheet name, cell range, previous and new values,
-    the date of correction, the author of the correction, and a comment explaining the change.
+    A correction to the BSS of a Livelihood Zone Baseline.
+
+    Each correction stores information about the changed data, including the worksheet name, cell range, previous and
+    new values, the date of correction, the author of the correction, and a comment explaining the change.
     """
 
     class WorksheetName(models.TextChoices):
@@ -791,6 +866,7 @@ class LivelihoodZoneBaselineCorrection(common_models.Model):
         TIMELINE = "Timeline", _("Timeline")
         SEAS_CAL = "Seas Cal", _("Seas Cal")
         EXP_FACTORS = "Exp factors", _("Exp factors")
+        GRAPHS = "Graphs", _("Graphs")
 
     livelihood_zone_baseline = models.ForeignKey(
         LivelihoodZoneBaseline,
@@ -3218,7 +3294,8 @@ class ReliefGiftOther(LivelihoodActivity):
 class Hunting(LivelihoodActivity):
     """
     Hunting by some households in a Wealth Group for their own consumption, for sale and for other uses.
-    Some BSS have hunting on the Data3 tab, for example, Madagascar/MG23
+
+    Some BSS have hunting on the Data3 tab, for example, Madagascar/MG23.
 
     Stored on the BSS 'Data3' worksheet in the 'Hunting' (Chasse) section, typically starting around Row 48
     """
@@ -3596,7 +3673,7 @@ class SeasonalActivityOccurrenceManager(common_models.IdentifierManager):
 
 class SeasonalActivityOccurrence(common_models.Model):
     """
-    The specific times when a Seasonal Activity is undertaken in a Community or in the Liveihood Zone as a whole.
+    The specific times when a Seasonal Activity is undertaken in a Community or in the Livelihood Zone as a whole.
 
     Stored in the BSS 'Seas Cal' worksheet, if present.
     """
@@ -3703,7 +3780,7 @@ class BaselineSeasonalActivityOccurrenceManager(InheritanceManager, SeasonalActi
 
 class BaselineSeasonalActivityOccurrence(SeasonalActivityOccurrence):
     """
-    The specific times when a Seasonal Activity is undertaken in the Liveihood Zone as a whole.
+    The specific times when a Seasonal Activity is undertaken in the Livelihood Zone as a whole.
 
     Stored in the BSS 'Seas Cal' worksheet, if present.
     """
@@ -3797,7 +3874,7 @@ class CommunityCropProduction(common_models.Model):
 
 class CommunityLivestock(common_models.Model):
     """
-    An animal typically raised by households in a Community, with revelant additional attributes.
+    An animal typically raised by households in a Community, with relevant additional attributes.
 
     This data is captured in the Community-level Form 3's LIVESTOCK PRODUCTION section,
     and is stored inthe BSS 'Production' worksheet. This data supports the
@@ -3805,7 +3882,7 @@ class CommunityLivestock(common_models.Model):
     that is contained in the LIAS. This data is not ingested from the BSS automatically.
     """
 
-    community = models.ForeignKey(Community, on_delete=models.CASCADE, verbose_name=_("Wealth Group"))
+    community = models.ForeignKey(Community, on_delete=models.CASCADE, verbose_name=_("Community or Village"))
     livestock = models.ForeignKey(
         ClassifiedProduct, db_column="livestock_code", on_delete=models.RESTRICT, verbose_name=_("Livestock Type")
     )
@@ -3856,7 +3933,9 @@ class CommunityLivestock(common_models.Model):
 
 class MarketPrice(common_models.Model):
     """
-    Prices for the reference year are interviewed in Form 3
+    The low and high prices of a Product in a Community during the reference year.
+
+    Prices for the reference year are interviewed in Form 3.
 
     Stored on the BSS 'Prices' worksheet.
 
@@ -4099,7 +4178,7 @@ class ExpandabilityFactor(models.Model):
 class CopingStrategy(models.Model):
     """
     The capacity of households to diversify and expand access to various sources of food and income,
-    and thus to cope with a specified hazard
+    and thus to cope with a specified hazard.
 
     Captured in the 'Coping' Sheet of the BSS whenever available
 
