@@ -6,6 +6,7 @@ import django_filters
 from dal import autocomplete
 from django.apps import apps
 from django.conf import settings
+from django.core.cache import cache
 from django.db import models
 from django.db.models import (
     CharField,
@@ -25,9 +26,11 @@ from django.db.models import (
     Value,
 )
 from django.db.models.functions import Cast, Coalesce, ExtractYear, NullIf, Round
+from django.http import HttpResponse
 from django.utils import translation
+from django.utils.decorators import method_decorator
 from django.utils.translation import override
-from django.views.decorators.cache import cache_page
+from django.views.decorators.cache import cache_control
 from django.views.decorators.http import condition
 from django_cte import CTE, with_cte
 from django_filters import rest_framework as filters
@@ -143,38 +146,70 @@ from .serializers import (
 
 def get_baseline_last_modified(request, *args, **kwargs) -> datetime.datetime | None:
     """
-    Return when the list of published baselines last changed, for use with Django's condition decorator.
+    Return when the list of baselines that the user may see last changed, for use with Django's condition decorator.
 
-    That is the most recent modification of any baseline, or the start of the most recent publication date if that
-    is later, because a baseline becomes visible on its publication date without being modified.
+    That is the most recent modification of those baselines, or of their Livelihood Zones and Source Organizations,
+    whose names are in the response. Or the start of the most recent publication date, if that is later, because a
+    baseline becomes visible on its publication date without being modified.
+
+    The result is stored on the request, because condition() and get_baseline_etag() both need it.
     """
-    last_modified = LivelihoodZoneBaseline.objects.aggregate(Max("modified"))["modified__max"]
-    last_published = LivelihoodZoneBaseline.objects.published().aggregate(Max("publication_date"))[
-        "publication_date__max"
-    ]
-    if last_published:
-        last_published = datetime.datetime.combine(last_published, datetime.time.min, tzinfo=datetime.timezone.utc)
-        if last_modified is None or last_published > last_modified:
-            return last_published
-    return last_modified
+    if hasattr(request, "baseline_last_modified"):
+        return request.baseline_last_modified
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    # shortcut: Country has no modified field, so a renamed country only appears when the date in the ETag changes at
+    # midnight UTC. Add a modified field to Country if that matters.
+    dates = LivelihoodZoneBaseline.objects.for_user(request.user).aggregate(
+        Max("modified"),
+        Max("livelihood_zone__modified"),
+        Max("source_organization__modified"),
+        last_published=Max("publication_date", filter=Q(publication_date__lte=today)),
+    )
+    if dates["last_published"]:
+        dates["last_published"] = datetime.datetime.combine(
+            dates["last_published"], datetime.time.min, tzinfo=datetime.timezone.utc
+        )
+    request.baseline_last_modified = max((date for date in dates.values() if date), default=None)
+    return request.baseline_last_modified
 
 
-def get_baseline_etag(request, *args, **kwargs) -> str | None:
+def get_baseline_etag(request, *args, **kwargs) -> str:
     """
-    Return a weak ETag for the list of published baselines, based on when it last changed and which are published.
+    Return a weak ETag for the list of baselines that the user may see, in the requested language and format.
 
-    The published baseline ids are included because a baseline can be published without being modified, for
-    example on the day its publication date is reached.
+    The ETag is calculated from everything the response depends on: when the baselines last changed, which baselines
+    the user may see, the date, the release, and the language, format and query parameters of the request. The visible
+    baseline ids are included because a baseline can be published, deleted or shared with a preview group without
+    changing when the baselines were last modified.
+
+    LivelihoodZoneBaselineViewSet.list() only serves a response from the server cache if it was stored with the
+    current ETag, so the ETag must change whenever the response does.
+
+    The result is stored on the request, because condition() and list() both need it.
 
     Uses weak ETag (W/ prefix) because we're comparing semantic equivalence of the data,
     not byte-for-byte equality. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/ETag
     """
-    last_modified = get_baseline_last_modified(request, *args, **kwargs)
-    if last_modified is None:
-        return None
-    published_ids = LivelihoodZoneBaseline.objects.published().order_by("pk").values_list("pk", flat=True)
-    version = f"{last_modified.isoformat()}|{','.join(str(pk) for pk in published_ids)}"
-    return f'W/"{hashlib.md5(version.encode()).hexdigest()}"'
+    if hasattr(request, "baseline_etag"):
+        return request.baseline_etag
+    visible_ids = LivelihoodZoneBaseline.objects.for_user(request.user).order_by("pk").values_list("pk", flat=True)
+    version = "~".join(
+        [
+            str(get_baseline_last_modified(request)),
+            ",".join(str(pk) for pk in visible_ids),
+            # Relative dates in the query, such as as_of_date=today, select different baselines each day
+            datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
+            # A release can change the response without changing the data
+            settings.APP_VERSION,
+            translation.get_language(),
+            request.accepted_renderer.format,
+            request.GET.urlencode(),
+            # The browsable API page shows the user's name
+            str(request.user.pk) if request.accepted_renderer.format == "api" else "",
+        ]
+    )
+    request.baseline_etag = f'W/"{hashlib.md5(version.encode()).hexdigest()}"'
+    return request.baseline_etag
 
 
 class SourceOrganizationFilterSet(filters.FilterSet):
@@ -382,29 +417,48 @@ class LivelihoodZoneBaselineViewSet(VisibleBaselineMixin, BaseModelViewSet):
             queryset = queryset.annotate(display_geography=Coalesce("simplified_geography", "geography"))
         return queryset
 
+    # cache_control() is above condition(), as the Django documentation recommends, so that a 304 response has the
+    # same Cache-Control header as a 200 response, as RFC 9110 requires. See
+    # https://docs.djangoproject.com/en/5.2/topics/conditional-view-processing/
+    # Every response is private, so that a shared cache, such as a proxy, never gives one user's list to another, and
+    # no-cache, so that browsers check the ETag before they use their copy.
+    @method_decorator(cache_control(no_cache=True, private=True))
+    @method_decorator(condition(etag_func=get_baseline_etag, last_modified_func=get_baseline_last_modified))
     def list(self, request, *args, **kwargs):
         """
-        List the baselines, using the server cache and conditional requests for users who see the public list.
+        List the Livelihood Zone Baselines.
 
-        Users who can see unpublished baselines get a fresh response every time, so that their results are never
-        cached and served to other users. The cache key includes today's date so that a baseline appears in the
-        public list on its publication date, rather than when the cached response expires.
+        Responses have an ETag header, so a client can send it back in an If-None-Match header, and get a
+        304 Not Modified response if the list hasn't changed.
         """
-        if LivelihoodZoneBaseline.objects.has_unpublished_for_user(request.user):
-            return super().list(request, *args, **kwargs)
-
-        def public_list(request, *args, **kwargs):
-            """
-            Return the list of baselines for users who only see published baselines.
-            """
-            return super(LivelihoodZoneBaselineViewSet, self).list(request, *args, **kwargs)
-
-        today = datetime.datetime.now(datetime.timezone.utc).date()
-        # Cache on server for 24 hours - cache_page must be outside condition per RFC 9110
-        view = cache_page(60 * 60 * 24, key_prefix=f"livelihoodzonebaseline-{today.isoformat()}")(
-            condition(etag_func=get_baseline_etag, last_modified_func=get_baseline_last_modified)(public_list)
+        # The server cache holds the latest response for each URL, language and format, with its ETag. A response is
+        # only served from the cache if its ETag is still current, which also stops a user who can see unpublished
+        # baselines getting the public list, because their ETag includes the ids of the baselines they can see.
+        representation = (
+            f"{request.build_absolute_uri()}~{translation.get_language()}~{request.accepted_renderer.format}"
         )
-        return view(request, *args, **kwargs)
+        key = f"livelihoodzonebaseline-list-{hashlib.md5(representation.encode()).hexdigest()}"
+        etag = get_baseline_etag(request)
+        cached = cache.get(key)
+        if cached and cached[0] == etag:
+            return cached[1]
+        response = super().list(request, *args, **kwargs)
+        # Only cache responses that are the same for every user: not the browsable API, which shows the user's name, or
+        # the list for a user who can see unpublished baselines. This is checked after the list is built, in case the
+        # user was given access to an unpublished baseline while it was being built.
+        if request.accepted_renderer.format != "api" and not LivelihoodZoneBaseline.objects.has_unpublished_for_user(
+            request.user
+        ):
+            # DRF renders the response after list() returns, so cache it once it has been rendered. Cache a plain
+            # HttpResponse, because a DRF Response also keeps the serialized data, which is larger than the content.
+            response.add_post_render_callback(
+                lambda rendered: cache.set(
+                    key,
+                    (etag, HttpResponse(rendered.content, status=rendered.status_code, headers=rendered.headers)),
+                    60 * 60 * 24,
+                )
+            )
+        return response
 
 
 class LivelihoodProductCategoryFilterSet(filters.FilterSet):

@@ -26,6 +26,7 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import NoReverseMatch, reverse
 from django.utils.http import http_date
@@ -746,13 +747,12 @@ class LivelihoodZoneBaselineViewSetTestCase(APITestCase):
     def test_conditional_request_headers(self):
         cache.clear()  # Clear cache to ensure clean state
 
-        # Test that 200 response includes ETag, Last-Modified, Cache-Control, and Expires headers
+        # Test that 200 response includes ETag, Last-Modified and Cache-Control headers
         response = self.client.get(self.url)
         self.assertEqual(response.status_code, 200)
         self.assertIn("ETag", response.headers)
         self.assertIn("Last-Modified", response.headers)
         self.assertIn("Cache-Control", response.headers)
-        self.assertIn("Expires", response.headers)
         self.assertTrue(response.headers["ETag"].startswith('W/"'))  # Weak ETag format
 
         # Test If-None-Match returns 304 when not modified
@@ -761,7 +761,6 @@ class LivelihoodZoneBaselineViewSetTestCase(APITestCase):
         response = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
         self.assertEqual(response.status_code, 304)
         self.assertIn("Cache-Control", response.headers)
-        self.assertIn("Expires", response.headers)
 
         # Test If-None-Match returns 200 when data is modified
         cache.clear()  # Clear cache before testing modified data
@@ -778,7 +777,6 @@ class LivelihoodZoneBaselineViewSetTestCase(APITestCase):
         response = self.client.get(self.url, HTTP_IF_MODIFIED_SINCE=future_date)
         self.assertEqual(response.status_code, 304)
         self.assertIn("Cache-Control", response.headers)
-        self.assertIn("Expires", response.headers)
 
 
 class LivelihoodZoneBaselineFacetedSearchViewTestCase(APITestCase):
@@ -8556,6 +8554,10 @@ class CopingStrategyViewSetTestCase(APITestCase):
         self.assertEqual(len(df), self.num_records + 1)
 
 
+# The CI settings use a DummyCache, so tests of the server cache need a real one
+LOCMEM_CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "baseline-tests"}}
+
+
 class VisibleBaselineViewSetTestCase(APITestCase):
     """
     Test that the API hides unpublished Livelihood Zone Baselines and their related data from users without access.
@@ -8646,9 +8648,11 @@ class VisibleBaselineViewSetTestCase(APITestCase):
                 }
                 self.assertEqual(found_ids, {self.unpublished_baseline.pk} & visible_ids)
 
+    @override_settings(CACHES=LOCMEM_CACHES)
     def test_baseline_list_cache_is_only_shared_by_users_who_see_published_baselines(self):
         """
-        The cached baseline list is never served to users who can preview baselines, or filled from their results.
+        The cached baseline list is never served to users who can preview baselines, or filled from their results, and
+        it is replaced as soon as the list of published baselines changes.
         """
         cache.clear()
         published_ids = {self.published_baseline.pk}
@@ -8657,15 +8661,89 @@ class VisibleBaselineViewSetTestCase(APITestCase):
         self.assertEqual(self.get_response_ids(AnonymousUser()), published_ids)
         self.assertEqual(self.get_response_ids(self.other_user), published_ids)
 
-        # Publishing a baseline doesn't modify it, but it still changes the ETag
+        # The anonymous response comes from the server cache, so it doesn't show an update that bypasses `modified`
+        LivelihoodZoneBaseline.objects.filter(pk=self.published_baseline.pk).update(population_source="Not cached")
         self.client.logout()
-        etag = self.client.get(self.url).headers["ETag"]
+        response = self.client.get(self.url)
+        self.assertNotContains(response, "Not cached")
+
+        # Publishing a baseline doesn't modify it, but it changes the ETag, so the cached response isn't served
         today = datetime.datetime.now(datetime.timezone.utc).date()
         LivelihoodZoneBaseline.objects.filter(pk=self.unpublished_baseline.pk).update(publication_date=today)
-        cache.clear()  # The cache key includes today's date, so the next day starts with an empty cache
-        response = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
-        self.assertEqual(response.status_code, 200)
+        response = self.client.get(self.url, HTTP_IF_NONE_MATCH=response.headers["ETag"])
+        self.assertContains(response, "Not cached")
         self.assertEqual({baseline["id"] for baseline in response.json()}, self.all_ids)
+        # The new response replaced the old one in the cache, rather than being added to it
+        self.assertEqual(sum("livelihoodzonebaseline-list" in key for key in cache._cache), 1)
+
+    @override_settings(CACHES=LOCMEM_CACHES)
+    def test_responses_that_depend_on_the_user_are_not_cached(self):
+        """
+        Responses for users who can preview baselines, and browsable API pages, which show the user's name, are never
+        cached on the server.
+        """
+        cache.clear()
+        for user, response_format in [(self.preview_user, "json"), (self.other_user, "api")]:
+            with self.subTest(user=str(user), format=response_format):
+                self.client.force_login(user)
+                self.client.get(self.url, {"format": response_format})
+                # An update that bypasses `modified`, which a response from the server cache wouldn't show
+                population_source = f"Updated for the {response_format} format"
+                LivelihoodZoneBaseline.objects.filter(pk=self.published_baseline.pk).update(
+                    population_source=population_source
+                )
+                self.assertContains(self.client.get(self.url, {"format": response_format}), population_source)
+        # Another user doesn't get the other user's browsable API page
+        self.client.logout()
+        self.assertNotContains(self.client.get(self.url, {"format": "api"}), self.other_user.username)
+
+    def test_etag_identifies_the_response(self):
+        """
+        Requests that get different responses get different ETags, a change that only other users can see doesn't
+        change the ETag, and a 304 response has the same Cache-Control header as a 200 response, as RFC 9110 requires.
+        """
+        self.client.logout()
+        response = self.client.get(self.url)
+        etag = response.headers["ETag"]
+        not_modified = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(not_modified.status_code, 304)
+        self.assertEqual(not_modified.headers["Cache-Control"], response.headers["Cache-Control"])
+        self.assertEqual(set(response.headers["Cache-Control"].split(", ")), {"no-cache", "private"})
+        # The CSV renderer adds no-cache without removing private
+        response = self.client.get(self.url, {"format": "csv"})
+        self.assertEqual(set(response.headers["Cache-Control"].split(", ")), {"no-cache", "private"})
+
+        # A different language, format, query or release, or a user who can preview baselines, gets a different ETag
+        variants = [
+            ({}, {"HTTP_ACCEPT_LANGUAGE": "fr"}),
+            ({}, {"HTTP_ACCEPT": "application/geo+json"}),
+            ({"search": self.published_baseline.livelihood_zone.code}, {}),
+        ]
+        for params, headers in variants:
+            with self.subTest(params=params, headers=headers):
+                response = self.client.get(self.url, params, HTTP_IF_NONE_MATCH=etag, **headers)
+                self.assertEqual(response.status_code, 200)
+        with self.settings(APP_VERSION="next-release"):
+            self.assertEqual(self.client.get(self.url, HTTP_IF_NONE_MATCH=etag).status_code, 200)
+        self.client.force_login(self.preview_user)
+        self.assertEqual(self.client.get(self.url, HTTP_IF_NONE_MATCH=etag).status_code, 200)
+        self.client.logout()
+
+        # The browsable API page shows the user's name, so its ETag also depends on the user
+        api_etag = self.client.get(self.url, {"format": "api"}).headers["ETag"]
+        self.client.force_login(self.other_user)
+        self.assertEqual(self.client.get(self.url, {"format": "api"}, HTTP_IF_NONE_MATCH=api_etag).status_code, 200)
+        self.client.logout()
+
+        # Saving an unpublished baseline doesn't change the list that anonymous users see
+        self.unpublished_baseline.save()
+        self.assertEqual(self.client.get(self.url, HTTP_IF_NONE_MATCH=etag).status_code, 304)
+
+        # Renaming the Livelihood Zone of a published baseline does, although it doesn't modify the baseline
+        livelihood_zone = self.published_baseline.livelihood_zone
+        livelihood_zone.name_en = "Renamed Livelihood Zone"
+        livelihood_zone.save()
+        self.assertContains(self.client.get(self.url, HTTP_IF_NONE_MATCH=etag), "Renamed Livelihood Zone")
 
     def test_files_are_only_served_to_users_who_may_see_their_baseline(self):
         """

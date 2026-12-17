@@ -2,6 +2,7 @@ import csv
 from collections.abc import Iterable, Mapping
 from io import BytesIO, TextIOWrapper
 
+from django.utils.cache import patch_cache_control
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 
 
@@ -81,7 +82,8 @@ class FormattedCSVRenderer(BaseRenderer):
             writer.writeheader()
             writer.writerows(data)
         renderer_context["response"]["Content-Disposition"] = 'attachment; filename="%s"' % self.filename
-        renderer_context["response"]["Cache-Control"] = "no-cache"
+        # Add to, rather than replace, any Cache-Control directives the view has set, such as private
+        patch_cache_control(renderer_context["response"], no_cache=True)
         csv_buffer.seek(0)
         return csv_buffer.buffer.getvalue()
 
