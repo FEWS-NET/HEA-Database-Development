@@ -22,7 +22,7 @@ causes many confusing failures in later stages, so it is quicker to fix it first
 | 1     | `update_external_assets`          | `bss_files`     | Read the BSS Metadata sheet and create the `bss_files` partitions |
 | 2     | `upload_baselines`                | `bss_files`     | Create a `LivelihoodZoneBaseline` for each BSS, with the original file attached |
 | 3     | `update_metadata`                 | None            | Load the Corrections worksheet from the BSS Metadata sheet |
-| 3     | `load_all_geographies`            | None            | Optional: load the zone geographies and populations from FDW |
+| 3     | `load_all_geographies`            | None            | Optional: load the zone geographies and populations from FDW, and simplify the geographies for the GeoJSON API |
 | 4     | `import_communities_from_fixture` | `bss_instances` | Crate the `corrected_files` and load the Communities into the database |
 | 5     | `update_metadata`                 | None            | Load the Community Aliases from the BSS Metadata sheet  |
 | 6     | `extract_dataframes`              | `bss_instances` | Extract the data from each corrected BSS into DataFrames |
@@ -65,7 +65,8 @@ failed partitions.
    Check: every partition succeeds. Also review the `missing_worksheets` and `worksheet_errors` metadata on
    `original_files`, which show BSSs that will probably fail in later stages.
 
-2. Optional: run `load_all_geographies` to add the geography and population estimate to each Baseline.
+2. Optional: run `load_all_geographies` to add the geography and population estimate to each Baseline. It also
+   simplifies the geographies served by the GeoJSON API: see [simplified_geographies.md](simplified_geographies.md).
 
 3. Wait for the `bss_instance_sensor` to create a `bss_instances` partition for each `LivelihoodZoneBaseline`. The
    sensor runs every 10 minutes.
