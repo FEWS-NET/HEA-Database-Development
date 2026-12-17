@@ -59,13 +59,14 @@ from pathlib import Path
 import django
 import pandas as pd
 from dagster import AssetExecutionContext, MetadataValue, Output, asset
-from django.db.models import Q
+from django.db.models import DecimalField, FloatField, IntegerField, Q
 from django.db.models.functions import Lower
 
 from ..configs import BSSMetadataConfig
 from ..partitions import bss_instances_partitions_def
 from ..utils import (
     class_from_name,
+    convert_numeric_text,
     get_errors_metadata,
     get_sample_data,
     prepare_lookup,
@@ -1276,6 +1277,7 @@ def get_instances_from_dataframe(
     strategy_type = None
     activity_attribute = None
     activity_field_names = None
+    numeric_activity_field_names = set()
     livelihood_strategy = previous_livelihood_strategy = None
     livelihood_strategies = []
     livelihood_activities = []
@@ -1874,6 +1876,7 @@ def get_instances_from_dataframe(
         nonlocal livelihood_activities_for_strategy
         nonlocal activity_attribute
         nonlocal activity_field_names
+        nonlocal numeric_activity_field_names
 
         # There are cases where attributes get copied to the new Livelihood Strategy or Livelihood Activities,
         # notably for MilkProduction and ButterProduction for camels and cattle.
@@ -1933,6 +1936,12 @@ def get_instances_from_dataframe(
                 for field in model._meta.concrete_fields
                 if field.get_attname() not in activity_field_names
             ]
+            # Numeric fields, whose values must be converted to numbers if they are stored as text in the BSS.
+            numeric_activity_field_names = {
+                field.name
+                for field in model._meta.concrete_fields
+                if isinstance(field, (DecimalField, FloatField, IntegerField))
+            }
 
         # Raise an error if we find attributes without a strategy_type being set, unless we are processing
         # the Livelihood Summary section, where we set the attribute from the section heading without wanting
@@ -2342,6 +2351,8 @@ def get_instances_from_dataframe(
                                 livelihood_activities_for_strategy[i]["extra"] = {}
                             livelihood_activities_for_strategy[i]["extra"][activity_attribute] = value
                         else:
+                            if activity_attribute in numeric_activity_field_names:
+                                value = convert_numeric_text(value)
                             livelihood_activities_for_strategy[i][activity_attribute] = value
 
         except Exception as e:
