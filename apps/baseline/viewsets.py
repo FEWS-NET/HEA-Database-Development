@@ -405,6 +405,18 @@ class LivelihoodZoneBaselineViewSet(VisibleBaselineMixin, BaseModelViewSet):
             return LivelihoodZoneBaselineGeoSerializer  # Use GeoFeatureModelSerializer for GeoJSON
         return LivelihoodZoneBaselineSerializer
 
+    def get_queryset(self):
+        """
+        Avoid loading the large geography columns that the response does not use.
+
+        GeoJSON serves the simplified geography, falling back to the full geography in the same query for a baseline
+        that has not been simplified yet. The other formats do not include a geography at all.
+        """
+        queryset = super().get_queryset().defer("geography", "simplified_geography")
+        if self.get_serializer_class() is LivelihoodZoneBaselineGeoSerializer:
+            queryset = queryset.annotate(display_geography=Coalesce("simplified_geography", "geography"))
+        return queryset
+
     # cache_control() is above condition(), as the Django documentation recommends, so that a 304 response has the
     # same Cache-Control header as a 200 response, as RFC 9110 requires. See
     # https://docs.djangoproject.com/en/5.2/topics/conditional-view-processing/

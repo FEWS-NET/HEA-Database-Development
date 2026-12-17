@@ -9,9 +9,11 @@ from io import StringIO
 import pandas as pd
 from bs4 import BeautifulSoup
 from django.contrib.auth.models import AnonymousUser, User
+from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
+from django.db import connection
 from django.db.models import (
     Case,
     ExpressionWrapper,
@@ -25,6 +27,7 @@ from django.db.models import (
 )
 from django.db.models.functions import Coalesce
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import NoReverseMatch, reverse
 from django.utils.http import http_date
 from django.utils.timezone import now
@@ -529,6 +532,30 @@ class LivelihoodZoneBaselineViewSetTestCase(APITestCase):
         feature = json_response["features"][0]
         self.assertIn("geometry", feature)
         self.assertIn("properties", feature)
+
+    def test_geojson_serves_simplified_geography(self):
+        """
+        GeoJSON serves the simplified geography rounded to 5 decimal places, falling back to the full geography for a
+        baseline that has not been simplified yet.
+        """
+        full = MultiPolygon(Polygon(((0, 0), (1.123456789, 0), (1, 1), (0, 0))), srid=4326)
+        simplified = MultiPolygon(Polygon(((0, 0), (2.123456789, 0), (2, 2), (0, 0))), srid=4326)
+        LivelihoodZoneBaseline.objects.filter(pk=self.data[0].pk).update(
+            geography=full, simplified_geography=simplified
+        )
+        LivelihoodZoneBaseline.objects.filter(pk=self.data[1].pk).update(geography=full)
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(self.url, {"format": "geojson"})
+        self.assertEqual(response.status_code, 200)
+        geometries = {feature["id"]: feature["geometry"] for feature in response.json()["features"]}
+        self.assertEqual(geometries[self.data[0].pk]["coordinates"], [[[[0, 0], [2.12346, 0], [2, 2], [0, 0]]]])
+        self.assertEqual(geometries[self.data[1].pk]["coordinates"], [[[[0, 0], [1.12346, 0], [1, 1], [0, 0]]]])
+        self.assertIsNone(geometries[self.data[2].pk])
+
+        # The fallback is loaded in the same query, so another unsimplified baseline doesn't add a query
+        LivelihoodZoneBaseline.objects.filter(pk=self.data[2].pk).update(geography=full)
+        with self.assertNumQueries(len(queries)):
+            self.client.get(self.url, {"format": "geojson"})
 
     def test_filter_by_country(self):
         country = CountryFactory(

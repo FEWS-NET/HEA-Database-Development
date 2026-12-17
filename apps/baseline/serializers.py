@@ -4,6 +4,7 @@ import datetime
 from django.db.models import Case, F, FloatField, Sum, Value, When
 from django.db.models.functions import Coalesce
 from rest_framework import serializers
+from rest_framework_gis.fields import GeometryField
 from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
 from common.fields import translation_fields
@@ -125,6 +126,10 @@ class LivelihoodZoneBaselineSerializer(serializers.ModelSerializer):
 
 
 class LivelihoodZoneBaselineGeoSerializer(GeoFeatureModelSerializer):
+    # Serve the simplified geography for display, falling back to the full geography (the `display_geography`
+    # annotation from LivelihoodZoneBaselineViewSet.get_queryset), rounded to 5 decimal places (~1 m), which
+    # roughly halves the size of the response.
+    geography = GeometryField(source="display_geography", precision=5, read_only=True)
     annual_kcals_cost = serializers.FloatField(read_only=True)
     baseline_average_household_size = serializers.FloatField(read_only=True)
     poor_average_household_size = serializers.FloatField(read_only=True)

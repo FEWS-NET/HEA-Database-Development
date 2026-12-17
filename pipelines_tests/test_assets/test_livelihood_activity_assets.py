@@ -421,9 +421,85 @@ class GetActivityLabelAttributesTestCase(TestCase):
         )
 
     @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
+    def test_numeric_values_stored_as_text_are_coerced(self, mock_get_wealth_group_dataframe):
+        """
+        Test that numeric values stored as text in the BSS are converted to numbers before deriving values.
+
+        Mirrors MG01 'Data'!BB449, where the months cell holds the text "2". Without coercion,
+        times_per_month 2 * months_per_year "2" gave times_per_year "22", and unit_multiple 50 * "22" gave a
+        quantity_purchased of one hundred 2s. Text that is not numeric is left unchanged for validation to report.
+        """
+        livelihood_zone_baseline = LivelihoodZoneBaselineFactory()
+        country = livelihood_zone_baseline.livelihood_zone.country
+        for purpose in ["MilkProduction", "ButterProduction"]:
+            SeasonFactory(country=country, purpose=purpose, aliases=["season 2"])
+        product = ClassifiedProductFactory(cpc="P23162")
+        product.aliases = ["riz"]
+        product.save()
+        get_label_attributes.cache_clear()
+        get_livelihood_activity_label_map.cache_clear()
+
+        baseline_key = list(livelihood_zone_baseline.natural_key())
+        mock_get_wealth_group_dataframe.return_value = pd.DataFrame(
+            [
+                {
+                    "bss_column": bss_column,
+                    "wealth_group_category": wealth_group_category,
+                    "community": community,
+                    "natural_key": baseline_key + [wealth_group_category, community],
+                }
+                for bss_column, wealth_group_category, community in [
+                    ("B", "BO", "Community 1"),
+                    ("C", "BO", "Community 2"),
+                ]
+            ]
+        )
+        dataframe = pd.DataFrame(
+            {
+                "A": [
+                    "",
+                    "",
+                    "",
+                    "HH size",
+                    "achat nourriture:",
+                    "Riz: nom mesure locale",
+                    "poids de la mesure",
+                    "nbr fois / mois",
+                    "nbr mois",
+                    "coût par mesure",
+                    "dépense",
+                ],
+                "B": ["", "", "", 7, "", "sac", 50, 2, "2", 3600, 720000],
+                "C": ["", "", "", 7, "", "sac", " 50 ", "1.5", 4, "n/a", 1080000],
+            }
+        )
+
+        output = get_instances_from_dataframe(
+            context=Mock(),
+            config=Mock(strict=False),
+            df=dataframe,
+            livelihood_zone_baseline=livelihood_zone_baseline,
+            activity_type=LIVELIHOOD_ACTIVITY,
+            num_header_rows=4,
+            partition_key="TEST001",
+        )
+
+        activities = {activity["bss_column"]: activity for activity in output.value["LivelihoodActivity"]}
+        self.assertEqual(sorted(activities), ["B", "C"])
+        self.assertEqual(activities["B"]["strategy_type"], "FoodPurchase")
+        self.assertEqual(activities["B"]["months_per_year"], 2)
+        self.assertEqual(activities["B"]["times_per_year"], 4)
+        self.assertEqual(activities["B"]["quantity_purchased"], 200)
+        self.assertEqual(activities["C"]["unit_multiple"], 50)
+        self.assertEqual(activities["C"]["times_per_month"], 1.5)
+        self.assertEqual(activities["C"]["times_per_year"], 6)
+        self.assertEqual(activities["C"]["quantity_purchased"], 300)
+        self.assertEqual(activities["C"]["price"], "n/a")
+
+    @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")
     def test_bare_product_label_values_are_expenditure_or_activity_notes(self, mock_get_wealth_group_dataframe):
         """
-        Test the values on a row whose label only names a product, for OtherPurchase and other strategy types.
+        Test values on a row whose label only names a product for OtherPurchase and other strategy types.
 
         Mirrors TD08 'Data' rows 460-468, where 'Mil' holds the name of the local measure and the expenditure is
         on the later 'dépense' row, and CD17 'Data' rows 476-481, where 'Sucre' holds the kg per purchase. Only
@@ -461,8 +537,6 @@ class GetActivityLabelAttributesTestCase(TestCase):
                 },
             ]
         )
-
-        # The fourth header row is the household size (row 40 in the BSS).
         dataframe = pd.DataFrame(
             {
                 "A": [
@@ -507,18 +581,15 @@ class GetActivityLabelAttributesTestCase(TestCase):
             for activity in output.value["LivelihoodActivity"]
             if activity["bss_column"] == "B"
         }
-        # FoodPurchase text is kept as notes, and the expenditure comes from the later 'dépense' row
         self.assertEqual(activities["R01182"]["extra"]["activity_notes"], "Coro")
         self.assertNotIn("label 'Mil'", context.log.error.call_args.args[0])
         self.assertEqual(activities["R01182"]["expenditure"], 24080)
-        # FoodPurchase numbers are reported, not stored, and the expenditure comes from the later 'dépense' row
         self.assertNotIn("activity_notes", activities["P23511"].get("extra", {}))
         self.assertEqual(activities["P23511"]["expenditure"], 208000)
         self.assertIn(
             "Found values 0.5 without an identified attribute on row 9 for label 'Sucre'",
             context.log.error.call_args.args[0],
         )
-        # OtherPurchase holds the expenditure on the product row
         self.assertEqual(activities["P35321"]["expenditure"], 13000)
 
     @patch("pipelines.assets.livelihood_activity.get_wealth_group_dataframe")

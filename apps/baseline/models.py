@@ -390,6 +390,19 @@ class LivelihoodZoneBaseline(common_models.Model):
         LivelihoodZone, db_column="livelihood_zone_code", on_delete=models.RESTRICT, verbose_name=_("Livelihood Zone")
     )
     geography = models.MultiPolygonField(geography=True, dim=2, blank=True, null=True, verbose_name=_("geography"))
+    simplified_geography = models.MultiPolygonField(
+        geography=True,
+        dim=2,
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name=_("simplified geography"),
+        help_text=_(
+            "A display-only copy of the geography with fewer vertices, simplified together with the neighbouring "
+            "Livelihood Zone Baselines so that shared borders still match. Populated by the "
+            "simplify_geographies management command."
+        ),
+    )
 
     primary_livelihood_system = models.ForeignKey(
         LivelihoodSystem,
@@ -711,6 +724,18 @@ class LivelihoodZoneBaseline(common_models.Model):
     def annual_kcals_cost(self):
         return self._annual_kcals_cost
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        """
+        Load an instance and remember the geography it was loaded with.
+
+        `save()` compares against this to detect a changed geography. It is unset when the geography was deferred.
+        """
+        instance = super().from_db(db, field_names, values)
+        if "geography" in instance.__dict__:
+            instance._loaded_geography = instance.geography
+        return instance
+
     def calculate_fields(self):
         self._annual_kcals_cost = self._get_annual_kcals_cost()
 
@@ -725,7 +750,24 @@ class LivelihoodZoneBaseline(common_models.Model):
         update_fields = kwargs.get("update_fields")
         if update_fields is not None:
             kwargs["update_fields"] = set(update_fields) | {"_annual_kcals_cost"}
+
+        # The simplified geography is derived from the geography, so clear it when the geography changes, otherwise
+        # the GeoJSON API keeps serving the old boundary. The API then serves the full geography until the
+        # simplify_geographies command runs again. A geography that was assigned without being loaded first is
+        # treated as changed.
+        if (
+            not self._state.adding
+            and "geography" in self.__dict__
+            and (update_fields is None or "geography" in update_fields)
+            and self.geography != getattr(self, "_loaded_geography", object())
+        ):
+            self.simplified_geography = None
+            if update_fields is not None:
+                kwargs["update_fields"] |= {"simplified_geography"}
+
         super().save(*args, **kwargs)
+        if "geography" in self.__dict__:
+            self._loaded_geography = self.geography
         self.clear_threshold_cache()
 
     def clear_threshold_cache(self):
