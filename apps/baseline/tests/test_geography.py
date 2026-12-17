@@ -3,7 +3,10 @@ import datetime
 from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.test import TestCase
 
-from baseline.geography import simplify_livelihood_zone_baseline_geographies
+from baseline.geography import (
+    SimplifyStrategy,
+    simplify_livelihood_zone_baseline_geographies,
+)
 from baseline.models import LivelihoodZoneBaseline
 
 from .factories import LivelihoodZoneBaselineFactory, LivelihoodZoneFactory
@@ -68,6 +71,21 @@ class SimplifyGeographiesTestCase(TestCase):
         """
         simplify_livelihood_zone_baseline_geographies()
         self.assertGreater(self.simplified(self.older).area, 0.99 * self.older.geography.area)
+
+    def test_fallback_strategies(self):
+        """
+        Each fallback, used when the database lacks the newer coverage functions, simplifies every baseline.
+        """
+        for strategy in (SimplifyStrategy.COVERAGE, SimplifyStrategy.PRESERVE_TOPOLOGY):
+            with self.subTest(strategy=strategy):
+                LivelihoodZoneBaseline.objects.update(simplified_geography=None)
+                result = simplify_livelihood_zone_baseline_geographies(strategies=[strategy])
+                self.assertEqual(result.strategy, strategy)
+                self.assertFalse(
+                    LivelihoodZoneBaseline.objects.filter(
+                        geography__isnull=False, simplified_geography__isnull=True
+                    ).exists()
+                )
 
     def test_rerun_changes_nothing(self):
         """
